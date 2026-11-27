@@ -3,6 +3,7 @@ use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     fs,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use anyhow::{Context, Result};
@@ -124,19 +125,32 @@ pub fn load_documents_with_data_dir(
     )
 }
 
+fn builtin_documents() -> Result<&'static [KnowledgeDocument]> {
+    static BUILTIN_CACHE: OnceLock<Vec<KnowledgeDocument>> = OnceLock::new();
+    if let Some(cached) = BUILTIN_CACHE.get() {
+        return Ok(cached.as_slice());
+    }
+    let mut parsed = Vec::with_capacity(BUILTIN_DOCUMENTS.len());
+    for (path, content) in BUILTIN_DOCUMENTS {
+        parsed.push(
+            parse_document_for_source(path, content, "builtin", path, false)
+                .with_context(|| format!("invalid built-in knowledge document {path}"))?,
+        );
+    }
+    let _ = BUILTIN_CACHE.set(parsed);
+    Ok(BUILTIN_CACHE
+        .get()
+        .expect("builtin cache initialized")
+        .as_slice())
+}
+
 fn load_all_documents_with_roots(
     project_root: &Path,
     package_dir: &Path,
     notes_dir: &Path,
 ) -> Result<LoadReport> {
-    let mut documents = Vec::new();
+    let mut documents = builtin_documents()?.to_vec();
     let mut invalid = Vec::new();
-    for (path, content) in BUILTIN_DOCUMENTS {
-        documents.push(
-            parse_document_for_source(path, content, "builtin", path, false)
-                .with_context(|| format!("invalid built-in knowledge document {path}"))?,
-        );
-    }
     collect_source(
         notes_dir,
         "user",
@@ -377,25 +391,26 @@ fn collect_source(
 }
 
 fn mark_duplicate_ids(documents: &mut [KnowledgeDocument], invalid: &mut Vec<InvalidDocument>) {
-    let mut seen: HashMap<(String, String), usize> = HashMap::new();
-    for position in 0..documents.len() {
-        let key = (
-            documents[position].source.clone(),
-            documents[position].metadata.id.clone(),
-        );
-        if let Some(first) = seen.get(&key).copied() {
-            documents[position].effective = false;
-            documents[first].effective = false;
-            invalid.push(InvalidDocument {
-                path: documents[position].path.clone(),
-                error: format!(
-                    "duplicate ID {} in source {}; first seen at {}",
-                    key.1, key.0, documents[first].path
-                ),
-            });
+    let mut seen: HashMap<(&str, &str), usize> = HashMap::with_capacity(documents.len());
+    let mut duplicates = Vec::new();
+    for (position, document) in documents.iter().enumerate() {
+        let key = (document.source.as_str(), document.metadata.id.as_str());
+        if let Some(&first) = seen.get(&key) {
+            duplicates.push((position, first));
         } else {
             seen.insert(key, position);
         }
+    }
+    for (position, first) in duplicates {
+        invalid.push(InvalidDocument {
+            path: documents[position].path.clone(),
+            error: format!(
+                "duplicate ID {} in source {}; first seen at {}",
+                documents[position].metadata.id, documents[position].source, documents[first].path
+            ),
+        });
+        documents[position].effective = false;
+        documents[first].effective = false;
     }
 }
 
@@ -408,10 +423,16 @@ fn apply_overrides_in_scope(
     invalid: &mut Vec<InvalidDocument>,
     project_only: bool,
 ) {
-    let positions: HashMap<_, _> = documents
+    let has_overrides = documents
+        .iter()
+        .any(|document| document.metadata.overrides.is_some());
+    if !has_overrides {
+        return;
+    }
+    let positions: HashMap<&str, usize> = documents
         .iter()
         .enumerate()
-        .map(|(position, document)| (document.source_id.clone(), position))
+        .map(|(position, document)| (document.source_id.as_str(), position))
         .collect();
     let mut cycle_members = HashSet::new();
     for start in 0..documents.len() {
@@ -426,7 +447,7 @@ fn apply_overrides_in_scope(
                 break;
             }
             path.push(current);
-            let Some(target) = documents[current].metadata.overrides.as_ref() else {
+            let Some(target) = documents[current].metadata.overrides.as_deref() else {
                 break;
             };
             let Some(next) = positions.get(target).copied() else {
@@ -435,6 +456,7 @@ fn apply_overrides_in_scope(
             current = next;
         }
     }
+    drop(positions);
     for position in cycle_members {
         documents[position].effective = false;
         let target = documents[position]
@@ -455,7 +477,7 @@ fn apply_overrides_in_scope(
 
     let mut groups: HashMap<String, Vec<(u8, usize)>> = HashMap::new();
     for (position, document) in documents.iter_mut().enumerate() {
-        let Some(target) = document.metadata.overrides.clone() else {
+        let Some(target) = document.metadata.overrides.as_deref() else {
             continue;
         };
         if !document.effective {
@@ -466,12 +488,15 @@ fn apply_overrides_in_scope(
             "user" => 1,
             _ => 0,
         };
-        if priority == 0 || !valid_reference(&target, true) {
+        if priority == 0 || !valid_reference(target, true) {
             document.effective = false;
             invalid.push(InvalidDocument { path: document.path.clone(), error: format!("invalid override target {target:?}; only user/project notes may override a source-qualified ID") });
             continue;
         }
-        groups.entry(target).or_default().push((priority, position));
+        groups
+            .entry(target.to_owned())
+            .or_default()
+            .push((priority, position));
     }
     for (target, candidates) in groups {
         if documents

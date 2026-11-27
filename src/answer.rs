@@ -64,6 +64,31 @@ pub fn answer_with_scope(
     let question = redacted_question.as_str();
     let language = choose_language(&output.language, question);
     let retrieved = knowledge::retrieval::retrieve_with_scope(project, question, &language, scope)?;
+    build_answer_report(question, project, language, retrieved, scanner)
+}
+
+pub fn answer_with_session(
+    session: &mut knowledge::retrieval::KnowledgeSession,
+    question: &str,
+    output: &OutputConfig,
+    scanner: &ScannerConfig,
+) -> Result<AnswerReport> {
+    knowledge::retrieval::validate_query(question)?;
+    let redacted_question = security::redact_sensitive(question);
+    let question = redacted_question.as_str();
+    let language = choose_language(&output.language, question);
+    let retrieved = session.retrieve(question, &language)?;
+    let project = session.project_root().to_path_buf();
+    build_answer_report(question, &project, language, retrieved, scanner)
+}
+
+fn build_answer_report(
+    question: &str,
+    project: &Path,
+    language: String,
+    retrieved: knowledge::RetrievalReport,
+    scanner: &ScannerConfig,
+) -> Result<AnswerReport> {
     let mut warnings: Vec<_> = retrieved
         .invalid
         .iter()

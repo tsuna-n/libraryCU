@@ -33,6 +33,7 @@ fn serve(
     mut input: impl BufRead,
     mut output: impl Write,
 ) -> Result<()> {
+    let mut session = knowledge::retrieval::KnowledgeSession::new(project, scope)?;
     let mut initialized = false;
     let mut ready = false;
     loop {
@@ -134,7 +135,7 @@ fn serve(
                         "Unknown tool; only search_knowledge, inspect_knowledge and explain_error are available",
                     )
                 }
-                Ok(call) => rpc_result(id, tool_result(call_tool(project, scope, call))),
+                Ok(call) => rpc_result(id, tool_result(call_tool(&mut session, call))),
                 Err(_) => rpc_error(id, -32602, "Invalid tools/call parameters"),
             },
             _ => rpc_error(id, -32601, "Method not found"),
@@ -205,7 +206,10 @@ struct ExplainArguments {
     text: String,
 }
 
-fn call_tool(project: &Path, scope: RetrievalScope, call: ToolCall) -> Result<Value> {
+fn call_tool(
+    session: &mut knowledge::retrieval::KnowledgeSession,
+    call: ToolCall,
+) -> Result<Value> {
     // Validate before doing any reads; no caller-controlled roots, AI or writes.
     match call.name.as_str() {
         "search_knowledge" => {
@@ -216,7 +220,7 @@ fn call_tool(project: &Path, scope: RetrievalScope, call: ToolCall) -> Result<Va
             {
                 bail!("query must be 1..8192 bytes and limit must be 1..20");
             }
-            search(project, scope, args)
+            search(session, args)
         }
         "inspect_knowledge" => {
             let args: InspectArguments = serde_json::from_value(Value::Object(call.arguments))
@@ -226,7 +230,7 @@ fn call_tool(project: &Path, scope: RetrievalScope, call: ToolCall) -> Result<Va
             {
                 bail!("source_id must be a source-qualified knowledge ID, not a path");
             }
-            inspect(project, scope, &args.source_id)
+            inspect(session, &args.source_id)
         }
         "explain_error" => {
             let args: ExplainArguments = serde_json::from_value(Value::Object(call.arguments))
@@ -234,12 +238,11 @@ fn call_tool(project: &Path, scope: RetrievalScope, call: ToolCall) -> Result<Va
             if args.text.trim().is_empty() || args.text.len() > MAX_ERROR_BYTES {
                 bail!("text must be nonempty and at most 2 MB");
             }
-            let text = crate::security::redact_sensitive(&args.text);
-            crate::diagnostics::explain_with_scope(
-                &text,
-                project,
+            let text = crate::security::redact_sensitive_cow(&args.text);
+            crate::diagnostics::explanation::explain_with_session(
+                session,
+                text.as_ref(),
                 &crate::config::settings::ScannerConfig::default(),
-                scope,
             )
             .map(|report| json!({"report":report}))
         }
@@ -262,10 +265,13 @@ fn tool_result(result: Result<Value>) -> Value {
     }
 }
 
-fn search(project: &Path, scope: RetrievalScope, args: SearchArguments) -> Result<Value> {
-    let query = crate::security::redact_sensitive(&args.query);
-    let language = crate::answer::choose_language("auto", &query);
-    let retrieved = knowledge::retrieval::retrieve_with_scope(project, &query, &language, scope)?;
+fn search(
+    session: &mut knowledge::retrieval::KnowledgeSession,
+    args: SearchArguments,
+) -> Result<Value> {
+    let query = crate::security::redact_sensitive_cow(&args.query);
+    let language = crate::answer::choose_language("auto", query.as_ref());
+    let retrieved = session.retrieve(query.as_ref(), &language)?;
     let results: Vec<_> = retrieved.results.into_iter().filter(crate::answer::is_adequate).take(args.limit).map(|item| json!({
         "source_id":item.source_id,"source":item.document.source,"title":item.document.title,
         "excerpt":item.excerpt,"score":item.score,"match_reason":item.match_reason,
@@ -274,20 +280,18 @@ fn search(project: &Path, scope: RetrievalScope, args: SearchArguments) -> Resul
     Ok(json!({"results":results,"invalid":retrieved.invalid}))
 }
 
-fn inspect(project: &Path, scope: RetrievalScope, reference: &str) -> Result<Value> {
-    let loaded = knowledge::loader::load_all_documents_with_scope(project, scope)?;
-    let document = knowledge::resolve_entry(&loaded.documents, reference)?;
-    if !document.effective {
-        bail!(
-            "knowledge entry is overridden or invalid; inspect an effective ID returned by search"
-        );
-    }
+fn inspect(session: &mut knowledge::retrieval::KnowledgeSession, reference: &str) -> Result<Value> {
+    let document = session.inspect(reference)?;
     Ok(json!({"document":document}))
 }
 
 fn redact(value: &mut Value) {
     match value {
-        Value::String(text) => *text = crate::security::redact_sensitive(text),
+        Value::String(text) => {
+            if let std::borrow::Cow::Owned(redacted) = crate::security::redact_sensitive_cow(text) {
+                *text = redacted;
+            }
+        }
         Value::Array(items) => items.iter_mut().for_each(redact),
         Value::Object(map) => map.values_mut().for_each(redact),
         _ => {}

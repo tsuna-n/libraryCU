@@ -72,19 +72,52 @@ pub fn explain_with_scope(
         .cloned()
         .context("no error input was provided")?;
     let scan = scan_project(project_path, scanner_config)?;
-    let retrieved = match scope {
-        knowledge::retrieval::RetrievalScope::All => {
-            knowledge::retrieval::retrieve_diagnostic(&scan.project.root, input, &diagnostic)?
-        }
-        knowledge::retrieval::RetrievalScope::Project => {
-            knowledge::retrieval::retrieve_diagnostic_with_scope(
-                &scan.project.root,
-                input,
-                &diagnostic,
-                scope,
-            )?
-        }
-    };
+    let retrieved = knowledge::retrieval::retrieve_diagnostic_for_project(
+        &scan.project,
+        input,
+        &diagnostic,
+        scope,
+    )?;
+    build_explanation_report(
+        input,
+        diagnostics,
+        diagnostic,
+        scan,
+        retrieved,
+        scanner_config,
+    )
+}
+
+pub fn explain_with_session(
+    session: &mut knowledge::retrieval::KnowledgeSession,
+    input: &str,
+    scanner_config: &ScannerConfig,
+) -> Result<ExplanationReport> {
+    let diagnostics = super::parser::parse_diagnostics(input);
+    let diagnostic = diagnostics
+        .first()
+        .cloned()
+        .context("no error input was provided")?;
+    let scan = scan_project(session.project_root(), scanner_config)?;
+    let retrieved = session.retrieve_diagnostic(input, &diagnostic)?;
+    build_explanation_report(
+        input,
+        diagnostics,
+        diagnostic,
+        scan,
+        retrieved,
+        scanner_config,
+    )
+}
+
+fn build_explanation_report(
+    input: &str,
+    diagnostics: Vec<Diagnostic>,
+    diagnostic: Diagnostic,
+    scan: crate::scanner::ScanReport,
+    retrieved: knowledge::RetrievalReport,
+    scanner_config: &ScannerConfig,
+) -> Result<ExplanationReport> {
     let RuleOutcome {
         mut evidence,
         mut cause,

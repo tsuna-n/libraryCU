@@ -1,4 +1,4 @@
-use std::{cmp::Reverse, collections::HashMap};
+use std::{borrow::Cow, cmp::Reverse, collections::HashMap};
 
 use serde::Serialize;
 
@@ -16,6 +16,7 @@ const TERM_TITLE_WEIGHT: u32 = 20;
 const TERM_BODY_WEIGHT: u32 = 3;
 /// Maximum body occurrences counted per term.
 const MAX_BODY_HITS: u32 = 5;
+const LANGUAGE_MATCH_WEIGHT: u32 = 15;
 const PROJECT_CONTEXT_WEIGHT: u32 = 15;
 const ENGLISH_MARKER: &str = "<!-- lbc:en -->";
 const THAI_MARKER: &str = "<!-- lbc:th -->";
@@ -27,13 +28,35 @@ pub const PYTHON_ERROR_FALLBACK_REASON: &str = "python error fallback";
 /// re-lowering every document field on every query.
 pub struct KnowledgeIndex {
     documents: Vec<KnowledgeDocument>,
-    by_error_code: HashMap<String, Vec<usize>>,
-    by_tag: HashMap<String, Vec<usize>>,
-    by_keyword: HashMap<String, Vec<usize>>,
-    by_category: HashMap<String, Vec<usize>>,
-    by_tool: HashMap<String, Vec<usize>>,
-    titles: Vec<String>,
-    bodies: Vec<String>,
+    by_error_code: HashMap<Box<str>, Vec<u32>>,
+    by_tag: HashMap<Box<str>, Vec<u32>>,
+    by_keyword: HashMap<Box<str>, Vec<u32>>,
+    by_category: HashMap<Box<str>, Vec<u32>>,
+    by_tool: HashMap<Box<str>, Vec<u32>>,
+    by_language: HashMap<Box<str>, Vec<u32>>,
+    phrase_postings: Vec<(Box<str>, Vec<u32>)>,
+    source_ids_lower: Vec<Box<str>>,
+    ids_lower: Vec<Box<str>>,
+    error_codes_lower: Vec<Option<Box<str>>>,
+    titles: Vec<Box<str>>,
+    titles_th: Vec<Option<Box<str>>>,
+    bodies: Vec<Box<str>>,
+}
+
+#[derive(Clone)]
+pub(super) struct Candidate {
+    pub(super) position: usize,
+    pub(super) score: u32,
+    pub(super) match_reason: &'static str,
+    pub(super) matched_terms: usize,
+    pub(super) query_terms: usize,
+    pub(super) phrase_length: usize,
+    pub(super) source_weight: u32,
+    pub(super) project_context_weight: u32,
+    pub(super) same_language: bool,
+    pub(super) project_language: Option<String>,
+    pub(super) project_tool: Option<String>,
+    pub(super) project_framework: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -64,26 +87,47 @@ impl KnowledgeIndex {
             by_keyword: HashMap::new(),
             by_category: HashMap::new(),
             by_tool: HashMap::new(),
+            by_language: HashMap::new(),
+            phrase_postings: Vec::new(),
+            source_ids_lower: Vec::with_capacity(count),
+            ids_lower: Vec::with_capacity(count),
+            error_codes_lower: Vec::with_capacity(count),
             titles: Vec::with_capacity(count),
+            titles_th: Vec::with_capacity(count),
             bodies: Vec::with_capacity(count),
         };
-        for (position, document) in index.documents.iter().enumerate() {
+        let mut phrase_map: HashMap<String, Vec<u32>> = HashMap::new();
+        for (pos_usize, document) in index.documents.iter().enumerate() {
+            let position = pos_usize as u32;
             let metadata = &document.metadata;
+            index
+                .source_ids_lower
+                .push(document.source_id.to_lowercase().into_boxed_str());
+            index
+                .ids_lower
+                .push(metadata.id.to_lowercase().into_boxed_str());
             if let Some(code) = metadata.error_code.as_deref() {
+                let lowered = code.to_lowercase();
                 index
                     .by_error_code
-                    .entry(code.to_lowercase())
+                    .entry(lowered.clone().into_boxed_str())
                     .or_default()
                     .push(position);
+                index.error_codes_lower.push(Some(lowered.into_boxed_str()));
+            } else {
+                index.error_codes_lower.push(None);
             }
             for tag in &metadata.tags {
                 add_lookup_value(&mut index.by_tag, tag, position);
+                add_phrase_value(&mut phrase_map, tag, position);
             }
             if let Some(framework) = &metadata.framework {
                 add_lookup_value(&mut index.by_tag, framework, position);
+                add_phrase_value(&mut phrase_map, framework, position);
             }
             for keyword in &metadata.keywords {
                 add_lookup_value(&mut index.by_keyword, keyword, position);
+                add_phrase_value(&mut phrase_map, keyword, position);
             }
             if let Some(category) = metadata.category.as_deref() {
                 add_lookup_value(&mut index.by_category, category, position);
@@ -91,9 +135,45 @@ impl KnowledgeIndex {
             if let Some(tool) = metadata.tool.as_deref() {
                 add_lookup_value(&mut index.by_tool, tool, position);
             }
-            index.titles.push(document.title.to_lowercase());
-            index.bodies.push(document.body.to_lowercase());
+            if let Some(language) = metadata.language.as_deref() {
+                add_language_value(&mut index.by_language, language, position);
+            }
+            index
+                .titles
+                .push(document.title.to_lowercase().into_boxed_str());
+            index.titles_th.push(
+                metadata
+                    .title_th
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|title| !title.is_empty())
+                    .map(|title| title.to_lowercase().into_boxed_str()),
+            );
+            index
+                .bodies
+                .push(document.body.to_lowercase().into_boxed_str());
         }
+        for map in [
+            &mut index.by_error_code,
+            &mut index.by_tag,
+            &mut index.by_keyword,
+            &mut index.by_category,
+            &mut index.by_tool,
+            &mut index.by_language,
+        ] {
+            for positions in map.values_mut() {
+                positions.dedup();
+            }
+        }
+        let mut phrase_postings: Vec<(Box<str>, Vec<u32>)> = phrase_map
+            .into_iter()
+            .map(|(phrase, mut positions)| {
+                positions.dedup();
+                (phrase.into_boxed_str(), positions)
+            })
+            .collect();
+        phrase_postings.sort_by(|left, right| left.0.cmp(&right.0));
+        index.phrase_postings = phrase_postings;
         index
     }
 
@@ -106,14 +186,42 @@ impl KnowledgeIndex {
         self.documents.is_empty()
     }
 
+    pub fn documents(&self) -> &[KnowledgeDocument] {
+        &self.documents
+    }
+
+    pub(super) fn title_lower(&self, position: usize) -> &str {
+        &self.titles[position]
+    }
+
+    pub(super) fn title_th_lower(&self, position: usize) -> Option<&str> {
+        self.titles_th[position].as_deref()
+    }
+
+    pub(super) fn body_lower(&self, position: usize) -> &str {
+        &self.bodies[position]
+    }
+
+    pub(super) fn source_id_lower(&self, position: usize) -> &str {
+        &self.source_ids_lower[position]
+    }
+
+    pub(super) fn id_lower(&self, position: usize) -> &str {
+        &self.ids_lower[position]
+    }
+
+    pub(super) fn error_code_lower(&self, position: usize) -> Option<&str> {
+        self.error_codes_lower[position].as_deref()
+    }
+
     /// Exact error-code lookup, the strongest retrieval signal.
     pub fn lookup_error_code(&self, code: &str) -> Vec<&KnowledgeDocument> {
         self.by_error_code
-            .get(&code.trim().to_lowercase())
+            .get(code.trim().to_lowercase().as_str())
             .map(|positions| {
                 positions
                     .iter()
-                    .map(|&position| &self.documents[position])
+                    .map(|&position| &self.documents[position as usize])
                     .collect()
             })
             .unwrap_or_default()
@@ -130,14 +238,14 @@ impl KnowledgeIndex {
 
     pub(super) fn has_explicit_identifier(&self, query: &str) -> bool {
         let query = query.trim().to_lowercase();
-        self.documents.iter().any(|document| {
-            contains_identifier(&query, &document.source_id.to_lowercase())
-                || query == document.metadata.id.to_lowercase()
+        (0..self.documents.len()).any(|pos| {
+            contains_identifier(&query, &self.source_ids_lower[pos])
+                || query == *self.ids_lower[pos]
         })
     }
 
     pub fn search_with_language(&self, query: &str, language: &str) -> Vec<SearchResult> {
-        self.search_with_context(query, language, None, |_, results| results)
+        self.search_with_context(query, language, None, |_, _, candidates| candidates)
     }
 
     pub(super) fn search_with_project(
@@ -145,7 +253,7 @@ impl KnowledgeIndex {
         query: &str,
         language: &str,
         project: &crate::scanner::ProjectInfo,
-        select: impl FnOnce(&str, Vec<SearchResult>) -> Vec<SearchResult>,
+        select: impl FnOnce(&str, &KnowledgeIndex, Vec<Candidate>) -> Vec<Candidate>,
     ) -> Vec<SearchResult> {
         self.search_with_context(query, language, Some(project), select)
     }
@@ -155,24 +263,55 @@ impl KnowledgeIndex {
         query: &str,
         language: &str,
         project: Option<&crate::scanner::ProjectInfo>,
-        select: impl FnOnce(&str, Vec<SearchResult>) -> Vec<SearchResult>,
+        select: impl FnOnce(&str, &KnowledgeIndex, Vec<Candidate>) -> Vec<Candidate>,
     ) -> Vec<SearchResult> {
         let normalized = query.trim().to_lowercase();
         if normalized.is_empty() {
             return Vec::new();
         }
         let terms = query_terms(&normalized);
+        let compound_identifiers = compound_underscore_tokens(&normalized);
         let query_language = query_language(query);
+        let doc_count = self.documents.len();
+        let words_per_doc = terms.len().div_ceil(64).max(1);
 
-        let mut scores = vec![0u32; self.documents.len()];
-        let mut matched_terms = vec![vec![false; terms.len()]; self.documents.len()];
-        let mut reasons = vec!["keyword match"; self.documents.len()];
-        let mut best_signal = vec![0u32; self.documents.len()];
-        let mut phrase_lengths = vec![0usize; self.documents.len()];
-        let mut query_phrases = Vec::new();
+        let mut scores = vec![0u32; doc_count];
+        let mut term_bits = vec![0u64; doc_count * words_per_doc];
+        let mut meta_bits = vec![0u64; doc_count * words_per_doc];
+        let mut reasons = vec!["keyword match"; doc_count];
+        let mut best_signal = vec![0u32; doc_count];
+        let mut phrase_lengths = vec![0usize; doc_count];
+        let mut term_doc_freq = vec![0usize; terms.len()];
+        let mut query_phrases: Vec<&str> = Vec::new();
+
+        let set_bit = |bits: &mut [u64], pos: usize, term_idx: usize| -> bool {
+            let word = pos * words_per_doc + (term_idx >> 6);
+            let mask = 1u64 << (term_idx & 63);
+            let was_set = (bits[word] & mask) != 0;
+            bits[word] |= mask;
+            !was_set
+        };
+        let has_bit = |bits: &[u64], pos: usize, term_idx: usize| -> bool {
+            let word = pos * words_per_doc + (term_idx >> 6);
+            let mask = 1u64 << (term_idx & 63);
+            (bits[word] & mask) != 0
+        };
+        let count_bits = |bits: &[u64], pos: usize| -> usize {
+            let start = pos * words_per_doc;
+            bits[start..start + words_per_doc]
+                .iter()
+                .map(|w| w.count_ones() as usize)
+                .sum()
+        };
 
         // `signal` orders which match is reported: the strongest signal seen wins.
-        let mut credit = |position: usize, score: u32, signal: u32, reason: &'static str| {
+        let credit = |scores: &mut [u32],
+                      best_signal: &mut [u32],
+                      reasons: &mut [&'static str],
+                      position: usize,
+                      score: u32,
+                      signal: u32,
+                      reason: &'static str| {
             scores[position] += score;
             if signal > best_signal[position] {
                 best_signal[position] = signal;
@@ -182,35 +321,65 @@ impl KnowledgeIndex {
 
         for (code, positions) in &self.by_error_code {
             if contains_term(&normalized, code) {
-                for &position in positions {
-                    credit(position, CODE_WEIGHT, CODE_WEIGHT, "exact error code");
+                for &pos in positions {
+                    let position = pos as usize;
+                    credit(
+                        &mut scores,
+                        &mut best_signal,
+                        &mut reasons,
+                        position,
+                        CODE_WEIGHT,
+                        CODE_WEIGHT,
+                        "exact error code",
+                    );
                 }
             }
         }
-        for (position, document) in self.documents.iter().enumerate() {
-            let source_id = document.source_id.to_lowercase();
-            if contains_identifier(&normalized, &source_id)
-                || normalized == document.metadata.id.to_lowercase()
+        for position in 0..doc_count {
+            let source_id = &self.source_ids_lower[position];
+            if contains_identifier(&normalized, source_id)
+                || normalized == *self.ids_lower[position]
             {
                 credit(
+                    &mut scores,
+                    &mut best_signal,
+                    &mut reasons,
                     position,
                     IDENTIFIER_WEIGHT,
                     IDENTIFIER_WEIGHT,
                     "exact identifier",
                 );
                 for (index, term) in terms.iter().enumerate() {
-                    if contains_term(&source_id, term) {
-                        matched_terms[position][index] = true;
+                    if contains_term(source_id, term) {
+                        set_bit(&mut term_bits, position, index);
                     }
                 }
             }
-            if contains_term(&self.titles[position], &normalized) {
-                credit(position, TITLE_WEIGHT, TITLE_WEIGHT, "title match");
+            let title = &self.titles[position];
+            let title_th = self.titles_th[position].as_deref();
+            if contains_term(title, &normalized)
+                || title_th.is_some_and(|th| contains_term(th, &normalized))
+            {
+                credit(
+                    &mut scores,
+                    &mut best_signal,
+                    &mut reasons,
+                    position,
+                    TITLE_WEIGHT,
+                    TITLE_WEIGHT,
+                    "title match",
+                );
             }
             for (term_index, term) in terms.iter().enumerate() {
-                if contains_term(&self.titles[position], term) {
-                    matched_terms[position][term_index] = true;
+                let mut term_hit = false;
+                if contains_term(title, term) || title_th.is_some_and(|th| contains_term(th, term))
+                {
+                    set_bit(&mut term_bits, position, term_index);
+                    term_hit = true;
                     credit(
+                        &mut scores,
+                        &mut best_signal,
+                        &mut reasons,
                         position,
                         TERM_TITLE_WEIGHT,
                         TERM_TITLE_WEIGHT,
@@ -221,65 +390,218 @@ impl KnowledgeIndex {
                     .take(MAX_BODY_HITS as usize)
                     .count() as u32;
                 if hits > 0 {
-                    matched_terms[position][term_index] = true;
+                    set_bit(&mut term_bits, position, term_index);
+                    term_hit = true;
                     credit(
+                        &mut scores,
+                        &mut best_signal,
+                        &mut reasons,
                         position,
                         TERM_BODY_WEIGHT * hits,
                         TERM_BODY_WEIGHT,
                         "keyword match",
                     );
                 }
+                if !term_hit && let Some(stem) = singular_fallback(term) {
+                    let stem_title = contains_term(title, &stem)
+                        || title_th.is_some_and(|th| contains_term(th, &stem));
+                    if stem_title {
+                        set_bit(&mut term_bits, position, term_index);
+                        credit(
+                            &mut scores,
+                            &mut best_signal,
+                            &mut reasons,
+                            position,
+                            TERM_TITLE_WEIGHT / 2,
+                            TERM_TITLE_WEIGHT / 2,
+                            "keyword match",
+                        );
+                    } else {
+                        let stem_hits =
+                            term_matches(&self.bodies[position], &stem).take(3).count() as u32;
+                        if stem_hits > 0 {
+                            set_bit(&mut term_bits, position, term_index);
+                            credit(
+                                &mut scores,
+                                &mut best_signal,
+                                &mut reasons,
+                                position,
+                                (TERM_BODY_WEIGHT * stem_hits).max(2),
+                                TERM_BODY_WEIGHT,
+                                "keyword match",
+                            );
+                        }
+                    }
+                }
+            }
+            for compound in &compound_identifiers {
+                let in_title = contains_term(title, compound)
+                    || title_th.is_some_and(|th| contains_term(th, compound));
+                let body_hits = term_matches(&self.bodies[position], compound)
+                    .take(MAX_BODY_HITS as usize)
+                    .count() as u32;
+                if in_title || body_hits > 0 {
+                    if in_title {
+                        credit(
+                            &mut scores,
+                            &mut best_signal,
+                            &mut reasons,
+                            position,
+                            TERM_TITLE_WEIGHT,
+                            TERM_TITLE_WEIGHT,
+                            "keyword match",
+                        );
+                    }
+                    if body_hits > 0 {
+                        credit(
+                            &mut scores,
+                            &mut best_signal,
+                            &mut reasons,
+                            position,
+                            TERM_BODY_WEIGHT * body_hits,
+                            TERM_BODY_WEIGHT,
+                            "keyword match",
+                        );
+                    }
+                    for (term_index, term) in terms.iter().enumerate() {
+                        if compound.split('_').any(|part| part == term) {
+                            set_bit(&mut term_bits, position, term_index);
+                        }
+                    }
+                }
             }
         }
         for (term_index, key) in terms.iter().enumerate() {
-            for positions in [
-                self.by_tag.get(key),
-                self.by_keyword.get(key),
-                self.by_category.get(key),
-                self.by_tool.get(key),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                for &position in positions {
-                    matched_terms[position][term_index] = true;
-                    credit(position, METADATA_WEIGHT, METADATA_WEIGHT, "metadata match");
-                }
-            }
-        }
-
-        // Multiword metadata is evidence only when the whole phrase is present.
-        // Individual generic words must not masquerade as a phrase match.
-        for (position, document) in self.documents.iter().enumerate() {
-            for phrase in document
-                .metadata
-                .keywords
-                .iter()
-                .chain(&document.metadata.tags)
-            {
-                let phrase = phrase.to_lowercase();
-                if (phrase.contains(' ') || phrase.chars().any(is_thai))
-                    && contains_term(&normalized, &phrase)
+            let mut lookup_key = |lookup: &str| {
+                for positions in [
+                    self.by_tag.get(lookup),
+                    self.by_keyword.get(lookup),
+                    self.by_category.get(lookup),
+                    self.by_tool.get(lookup),
+                ]
+                .into_iter()
+                .flatten()
                 {
-                    phrase_lengths[position] = phrase_lengths[position].max(phrase.chars().count());
-                    credit(position, METADATA_WEIGHT, METADATA_WEIGHT, "metadata match");
-                    for (index, term) in terms.iter().enumerate() {
-                        if contains_term(&phrase, term) {
-                            matched_terms[position][index] = true;
+                    for &pos in positions {
+                        let position = pos as usize;
+                        set_bit(&mut term_bits, position, term_index);
+                        if set_bit(&mut meta_bits, position, term_index) {
+                            credit(
+                                &mut scores,
+                                &mut best_signal,
+                                &mut reasons,
+                                position,
+                                METADATA_WEIGHT,
+                                METADATA_WEIGHT,
+                                "metadata match",
+                            );
                         }
                     }
-                    query_phrases.push(phrase);
+                }
+            };
+            lookup_key(key.as_str());
+            if let Some(stem) = singular_fallback(key) {
+                for positions in [
+                    self.by_tag.get(stem.as_ref()),
+                    self.by_keyword.get(stem.as_ref()),
+                    self.by_category.get(stem.as_ref()),
+                    self.by_tool.get(stem.as_ref()),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    for &pos in positions {
+                        let position = pos as usize;
+                        if !has_bit(&meta_bits, position, term_index) {
+                            set_bit(&mut term_bits, position, term_index);
+                            if set_bit(&mut meta_bits, position, term_index) {
+                                credit(
+                                    &mut scores,
+                                    &mut best_signal,
+                                    &mut reasons,
+                                    position,
+                                    METADATA_WEIGHT / 2,
+                                    METADATA_WEIGHT / 2,
+                                    "metadata match",
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(positions) = self.by_language.get(key.as_str()) {
+                for &pos in positions {
+                    let position = pos as usize;
+                    set_bit(&mut term_bits, position, term_index);
+                    if !has_bit(&meta_bits, position, term_index) {
+                        credit(
+                            &mut scores,
+                            &mut best_signal,
+                            &mut reasons,
+                            position,
+                            LANGUAGE_MATCH_WEIGHT,
+                            LANGUAGE_MATCH_WEIGHT,
+                            "keyword match",
+                        );
+                    }
                 }
             }
         }
 
-        query_phrases.sort();
-        query_phrases.dedup();
-        for (position, hits) in matched_terms.iter().enumerate() {
-            scores[position] += hits.iter().filter(|hit| **hit).count() as u32 * 25;
+        // Multiword (or hyphenated) metadata is evidence only when the whole phrase is present.
+        // Individual generic words must not masquerade as a phrase match.
+        for (phrase, positions) in &self.phrase_postings {
+            if contains_term(&normalized, phrase) {
+                let phrase_char_len = phrase.chars().count();
+                for &pos in positions {
+                    let position = pos as usize;
+                    phrase_lengths[position] = phrase_lengths[position].max(phrase_char_len);
+                    credit(
+                        &mut scores,
+                        &mut best_signal,
+                        &mut reasons,
+                        position,
+                        METADATA_WEIGHT,
+                        METADATA_WEIGHT,
+                        "metadata match",
+                    );
+                    for (index, term) in terms.iter().enumerate() {
+                        if contains_term(phrase, term) {
+                            set_bit(&mut term_bits, position, index);
+                        }
+                    }
+                }
+                query_phrases.push(phrase.as_ref());
+            }
+        }
+
+        for position in 0..doc_count {
+            for (term_index, freq) in term_doc_freq.iter_mut().enumerate() {
+                if has_bit(&term_bits, position, term_index) {
+                    *freq += 1;
+                }
+            }
+        }
+
+        for position in 0..doc_count {
+            let hits = count_bits(&term_bits, position);
+            if hits > 0 {
+                scores[position] += hits as u32 * 25;
+                if doc_count >= 4 {
+                    for (term_index, &df) in term_doc_freq.iter().enumerate() {
+                        if df > 0 && has_bit(&term_bits, position, term_index) {
+                            let idf_bonus = ((doc_count / df).min(8) as u32) * 2;
+                            scores[position] += idf_bonus;
+                        }
+                    }
+                }
+            }
             // The same symptom in ordinary Markdown carries the same phrase signal.
-            for phrase in &query_phrases {
+            for &phrase in &query_phrases {
                 if contains_term(&self.titles[position], phrase)
+                    || self.titles_th[position]
+                        .as_deref()
+                        .is_some_and(|th| contains_term(th, phrase))
                     || contains_term(&self.bodies[position], phrase)
                 {
                     phrase_lengths[position] = phrase_lengths[position].max(phrase.chars().count());
@@ -288,12 +610,10 @@ impl KnowledgeIndex {
         }
 
         if looks_like_python_failure(&normalized) {
-            for (position, document) in self.documents.iter().enumerate() {
-                if document.metadata.id == "python-traceback-playbook"
+            for position in 0..doc_count {
+                if self.documents[position].metadata.id == "python-traceback-playbook"
                     && !matches!(reasons[position], "exact error code" | "title match")
-                    && (terms.is_empty()
-                        || matched_terms[position].iter().filter(|hit| **hit).count() * 3
-                            < terms.len() * 2)
+                    && (terms.is_empty() || count_bits(&term_bits, position) * 3 < terms.len() * 2)
                 {
                     scores[position] = scores[position].max(1);
                     reasons[position] = PYTHON_ERROR_FALLBACK_REASON;
@@ -318,105 +638,79 @@ impl KnowledgeIndex {
             }
         }
 
-        let mut results: Vec<SearchResult> = self
-            .documents
-            .iter()
-            .enumerate()
-            .filter(|(position, _)| scores[*position] > 0)
-            .map(|(position, document)| {
-                let mut localized = document.clone();
-                if language == "th"
-                    && let Some(title) = &document.metadata.title_th
-                    && !title.trim().is_empty()
-                {
-                    localized.title.clone_from(title);
-                }
-                let body = localized_body(&document.body, language);
-                if body.len() != document.body.len() {
-                    localized.body.clear();
-                    localized.body.push_str(body);
-                }
-                SearchResult {
-                    source_id: localized.source_id.clone(),
-                    title: localized.title.clone(),
-                    kind: localized.kind.clone(),
-                    verification_status: localized.verification_status.clone(),
-                    source_locator: localized.path.clone(),
-                    score: scores[position] + source_weight(&document.source),
-                    match_reason: reasons[position].to_owned(),
-                    ranking_reasons: {
-                        let mut context = vec![reasons[position].to_owned()];
-                        if source_weight(&document.source) > 0 {
-                            context.push(format!("source preference: {}", document.source));
-                        }
-                        if let Some(language) = query_language
-                            && document
-                                .metadata
-                                .language
-                                .as_deref()
-                                .and_then(language_family)
-                                == Some(language)
-                        {
-                            context.push("same language".to_owned());
-                        }
-                        context
-                    },
-                    document: localized,
-                    excerpt: String::new(),
-                    matched_terms: matched_terms[position].iter().filter(|hit| **hit).count(),
+        let mut candidates: Vec<Candidate> = (0..doc_count)
+            .filter(|&position| scores[position] > 0)
+            .map(|position| {
+                let document = &self.documents[position];
+                let sw = source_weight(&document.source);
+                let same_language = query_language.is_some_and(|lang| {
+                    document
+                        .metadata
+                        .language
+                        .as_deref()
+                        .and_then(language_family)
+                        == Some(lang)
+                });
+                let mut candidate = Candidate {
+                    position,
+                    score: scores[position] + sw,
+                    match_reason: reasons[position],
+                    matched_terms: count_bits(&term_bits, position),
                     query_terms: terms.len(),
+                    phrase_length: phrase_lengths[position],
+                    source_weight: sw,
+                    project_context_weight: 0,
+                    same_language,
+                    project_language: None,
+                    project_tool: None,
+                    project_framework: None,
+                };
+                if let Some(project) = project
+                    && candidate_is_adequate(&candidate)
+                {
+                    let metadata = &document.metadata;
+                    let mut context_count = 0u32;
+                    if let Some(doc_lang) = &metadata.language
+                        && let Some(detected) = project.languages.iter().find(|detected| {
+                            doc_lang.eq_ignore_ascii_case(detected)
+                                || language_family(&doc_lang.to_lowercase()).is_some_and(|family| {
+                                    language_family(&detected.to_lowercase()) == Some(family)
+                                })
+                        })
+                    {
+                        candidate.project_language = Some(detected.clone());
+                        context_count += 1;
+                    }
+                    if let Some(tool) = &metadata.tool
+                        && let Some(detected) = project
+                            .build_systems
+                            .iter()
+                            .chain(&project.containers)
+                            .find(|detected| tool.eq_ignore_ascii_case(detected))
+                    {
+                        candidate.project_tool = Some(detected.clone());
+                        context_count += 1;
+                    }
+                    if let Some(framework) = &metadata.framework
+                        && let Some(detected) = project
+                            .frameworks
+                            .iter()
+                            .find(|detected| framework.eq_ignore_ascii_case(detected))
+                    {
+                        candidate.project_framework = Some(detected.clone());
+                        context_count += 1;
+                    }
+                    let cw = context_count * PROJECT_CONTEXT_WEIGHT;
+                    candidate.project_context_weight = cw;
+                    candidate.score += cw;
                 }
+                candidate
             })
             .collect();
-        if let Some(project) = project {
-            for result in results
-                .iter_mut()
-                .filter(|result| super::retrieval::is_adequate(result))
-            {
-                let metadata = &result.document.metadata;
-                if let Some(language) = &metadata.language
-                    && let Some(detected) = project.languages.iter().find(|detected| {
-                        language.eq_ignore_ascii_case(detected)
-                            || language_family(&language.to_lowercase()).is_some_and(|family| {
-                                language_family(&detected.to_lowercase()) == Some(family)
-                            })
-                    })
-                {
-                    result
-                        .ranking_reasons
-                        .push(format!("project language: {detected}"));
-                }
-                if let Some(tool) = &metadata.tool
-                    && let Some(detected) = project
-                        .build_systems
-                        .iter()
-                        .chain(&project.containers)
-                        .find(|detected| tool.eq_ignore_ascii_case(detected))
-                {
-                    result
-                        .ranking_reasons
-                        .push(format!("project tool: {detected}"));
-                }
-                if let Some(framework) = &metadata.framework
-                    && let Some(detected) = project
-                        .frameworks
-                        .iter()
-                        .find(|detected| framework.eq_ignore_ascii_case(detected))
-                {
-                    result
-                        .ranking_reasons
-                        .push(format!("project framework: {detected}"));
-                }
-                result.score += project_context_weight(result);
-            }
-        }
-        let phrase_by_source: HashMap<_, _> = self
-            .documents
-            .iter()
-            .zip(phrase_lengths)
-            .map(|(document, length)| (document.source_id.as_str(), length))
-            .collect();
-        results.sort_by(|left, right| {
+
+        candidates.sort_by(|left, right| {
+            let left_doc = &self.documents[left.position];
+            let right_doc = &self.documents[right.position];
             (right.match_reason == "exact error code")
                 .cmp(&(left.match_reason == "exact error code"))
                 .then_with(|| {
@@ -430,8 +724,7 @@ impl KnowledgeIndex {
                     if left.match_reason == "exact error code"
                         && right.match_reason == "exact error code"
                     {
-                        source_weight(&right.document.source)
-                            .cmp(&source_weight(&left.document.source))
+                        right.source_weight.cmp(&left.source_weight)
                     } else {
                         std::cmp::Ordering::Equal
                     }
@@ -439,28 +732,78 @@ impl KnowledgeIndex {
                 .then_with(|| {
                     (right.match_reason == "title match").cmp(&(left.match_reason == "title match"))
                 })
-                .then_with(|| {
-                    phrase_by_source
-                        .get(right.source_id.as_str())
-                        .cmp(&phrase_by_source.get(left.source_id.as_str()))
-                })
+                .then_with(|| right.phrase_length.cmp(&left.phrase_length))
                 .then_with(|| right.score.cmp(&left.score))
-                .then_with(|| left.document.title.cmp(&right.document.title))
-                .then_with(|| left.source_id.cmp(&right.source_id))
-                .then_with(|| left.source_locator.cmp(&right.source_locator))
+                .then_with(|| left_doc.title.cmp(&right_doc.title))
+                .then_with(|| left_doc.source_id.cmp(&right_doc.source_id))
+                .then_with(|| left_doc.path.cmp(&right_doc.path))
         });
-        let mut results = select(&normalized, results);
-        for result in &mut results {
-            let code = result
-                .document
-                .metadata
-                .error_code
-                .as_deref()
-                .filter(|_| result.match_reason == "exact error code");
-            result.excerpt = make_excerpt(&result.document.body, &terms, code);
-        }
-        results
+
+        let selected = select(&normalized, self, candidates);
+        selected
+            .into_iter()
+            .map(|candidate| {
+                let document = &self.documents[candidate.position];
+                let mut localized = document.clone();
+                if language == "th"
+                    && let Some(title) = &document.metadata.title_th
+                    && !title.trim().is_empty()
+                {
+                    localized.title.clone_from(title);
+                }
+                let body = localized_body(&document.body, language);
+                if body.len() != document.body.len() {
+                    localized.body.clear();
+                    localized.body.push_str(body);
+                }
+                let mut ranking_reasons = vec![candidate.match_reason.to_owned()];
+                if candidate.source_weight > 0 {
+                    ranking_reasons.push(format!("source preference: {}", document.source));
+                }
+                if candidate.same_language {
+                    ranking_reasons.push("same language".to_owned());
+                }
+                if let Some(detected) = candidate.project_language {
+                    ranking_reasons.push(format!("project language: {detected}"));
+                }
+                if let Some(detected) = candidate.project_tool {
+                    ranking_reasons.push(format!("project tool: {detected}"));
+                }
+                if let Some(detected) = candidate.project_framework {
+                    ranking_reasons.push(format!("project framework: {detected}"));
+                }
+                let code = localized
+                    .metadata
+                    .error_code
+                    .as_deref()
+                    .filter(|_| candidate.match_reason == "exact error code");
+                let excerpt = make_excerpt(&localized.body, &terms, code);
+                SearchResult {
+                    source_id: localized.source_id.clone(),
+                    title: localized.title.clone(),
+                    kind: localized.kind.clone(),
+                    verification_status: localized.verification_status.clone(),
+                    source_locator: localized.path.clone(),
+                    score: candidate.score,
+                    match_reason: candidate.match_reason.to_owned(),
+                    ranking_reasons,
+                    document: localized,
+                    excerpt,
+                    matched_terms: candidate.matched_terms,
+                    query_terms: candidate.query_terms,
+                }
+            })
+            .collect()
     }
+}
+
+pub(super) fn candidate_is_adequate(candidate: &Candidate) -> bool {
+    candidate.match_reason != PYTHON_ERROR_FALLBACK_REASON
+        && (matches!(
+            candidate.match_reason,
+            "exact error code" | "exact identifier" | "title match"
+        ) || (candidate.query_terms > 0
+            && candidate.matched_terms * 3 >= candidate.query_terms * 2))
 }
 
 // A bounded preference applies only after a real match. Stronger signals and
@@ -474,15 +817,6 @@ pub(super) fn source_weight(source: &str) -> u32 {
         source if source.starts_with("package:") => 10,
         _ => 0,
     }
-}
-
-pub(super) fn project_context_weight(result: &SearchResult) -> u32 {
-    result
-        .ranking_reasons
-        .iter()
-        .filter(|reason| reason.starts_with("project "))
-        .count() as u32
-        * PROJECT_CONTEXT_WEIGHT
 }
 
 pub(super) fn contains_identifier(query: &str, id: &str) -> bool {
@@ -513,16 +847,102 @@ fn localized_body<'a>(body: &'a str, language: &str) -> &'a str {
     }
 }
 
-fn add_lookup_value(map: &mut HashMap<String, Vec<usize>>, value: &str, position: usize) {
+fn add_lookup_value(map: &mut HashMap<Box<str>, Vec<u32>>, value: &str, position: u32) {
     let normalized = value.to_lowercase();
-    map.entry(normalized.clone()).or_default().push(position);
+    map.entry(normalized.clone().into_boxed_str())
+        .or_default()
+        .push(position);
     if normalized.chars().any(is_thai) {
         for fragment in query_terms(&normalized) {
             if fragment != normalized {
-                map.entry(fragment).or_default().push(position);
+                map.entry(fragment.into_boxed_str())
+                    .or_default()
+                    .push(position);
             }
         }
     }
+}
+
+fn add_phrase_value(map: &mut HashMap<String, Vec<u32>>, value: &str, position: u32) {
+    let normalized = value.to_lowercase();
+    if normalized.contains(' ') || normalized.chars().any(is_thai) {
+        map.entry(normalized.clone()).or_default().push(position);
+    }
+    if normalized.contains('-') {
+        let spaced = normalized.replace('-', " ");
+        if spaced.split_whitespace().count() > 1 {
+            map.entry(spaced).or_default().push(position);
+        }
+    }
+}
+
+fn add_language_value(map: &mut HashMap<Box<str>, Vec<u32>>, value: &str, position: u32) {
+    let normalized = value.trim().to_lowercase();
+    if normalized.is_empty() {
+        return;
+    }
+    map.entry(normalized.clone().into_boxed_str())
+        .or_default()
+        .push(position);
+    if let Some(family) = language_family(&normalized) {
+        if family != normalized {
+            map.entry(family.into()).or_default().push(position);
+        }
+        let aliases: &[&str] = match family {
+            "rust" => &["rustc", "cargo"],
+            "python" => &["pytest"],
+            "javascript" => &["node", "nodejs", "typescript"],
+            _ => &[],
+        };
+        for &alias in aliases {
+            if alias != normalized {
+                map.entry(alias.into()).or_default().push(position);
+            }
+        }
+    }
+}
+
+fn singular_fallback(term: &str) -> Option<Cow<'_, str>> {
+    if term.len() < 5 || !term.bytes().all(|b| b.is_ascii_lowercase()) {
+        return None;
+    }
+    if term.ends_with("ies") && term.len() >= 6 {
+        return Some(Cow::Owned(format!("{}y", &term[..term.len() - 3])));
+    }
+    if term.ends_with("sses")
+        || term.ends_with("ches")
+        || term.ends_with("shes")
+        || term.ends_with("xes")
+        || term.ends_with("zes")
+    {
+        return Some(Cow::Borrowed(&term[..term.len() - 2]));
+    }
+    if term.ends_with('s')
+        && !term.ends_with("ss")
+        && !term.ends_with("us")
+        && !term.ends_with("is")
+        && !term.ends_with("as")
+    {
+        return Some(Cow::Borrowed(&term[..term.len() - 1]));
+    }
+    None
+}
+
+fn compound_underscore_tokens(normalized: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    for token in normalized.split(|character: char| {
+        !character.is_alphanumeric()
+            && character != '_'
+            && !matches!(character, '\u{0e31}' | '\u{0e34}'..='\u{0e3a}' | '\u{0e47}'..='\u{0e4e}')
+    }) {
+        if token.contains('_')
+            && token.split('_').filter(|part| !part.is_empty()).count() >= 2
+            && !tokens.contains(&token)
+        {
+            tokens.push(token);
+        }
+    }
+    tokens
 }
 
 fn query_terms(normalized: &str) -> Vec<String> {
@@ -543,10 +963,8 @@ fn query_terms(normalized: &str) -> Vec<String> {
                     terms.push(fragment);
                 }
             }
-        } else {
-            if !terms.iter().any(|existing| existing == term) {
-                terms.push(term.to_owned());
-            }
+        } else if !terms.iter().any(|existing| existing == term) {
+            terms.push(term.to_owned());
         }
     }
     terms
@@ -596,54 +1014,93 @@ fn term_matches<'a>(text: &'a str, term: &'a str) -> impl Iterator<Item = (usize
 }
 
 fn trim_thai_question_words(mut term: &str) -> &str {
-    for prefix in ["แก้ปัญหา", "วิธีแก้", "ช่วยแก้"] {
-        if let Some(rest) = term.strip_prefix(prefix) {
-            term = rest;
-            break;
+    loop {
+        let before = term;
+        for prefix in ["ขอวิธีแก้", "อยากรู้", "แก้ปัญหา", "วิธีแก้", "ช่วยแก้", "ทำไม", "ปัญหา"]
+        {
+            if let Some(rest) = term.strip_prefix(prefix) {
+                term = rest;
+                break;
+            }
         }
-    }
-    for suffix in ["อย่างไร", "ยังไง"] {
-        if let Some(rest) = term.strip_suffix(suffix) {
-            term = rest;
+        for suffix in ["อย่างไร", "ยังไง", "ครับ", "ค่ะ", "นะคะ", "หน่อย"]
+        {
+            if let Some(rest) = term.strip_suffix(suffix) {
+                term = rest;
+                break;
+            }
+        }
+        if term == before {
             break;
         }
     }
     term
 }
 
-fn is_thai(character: char) -> bool {
+pub(crate) fn is_thai(character: char) -> bool {
     ('\u{0E00}'..='\u{0E7F}').contains(&character)
 }
 
 fn is_stopword(term: &str) -> bool {
     matches!(
         term,
-        "a" | "an"
+        "a" | "am"
+            | "an"
             | "and"
             | "are"
+            | "be"
+            | "been"
+            | "being"
+            | "can"
+            | "could"
+            | "did"
             | "do"
             | "does"
             | "for"
+            | "had"
+            | "has"
+            | "have"
             | "how"
             | "i"
             | "in"
             | "is"
             | "it"
+            | "my"
             | "of"
             | "on"
             | "or"
+            | "should"
             | "the"
             | "this"
             | "to"
+            | "was"
+            | "we"
+            | "were"
             | "what"
+            | "when"
+            | "where"
+            | "which"
+            | "who"
+            | "why"
+            | "will"
             | "with"
             | "work"
             | "works"
+            | "would"
+            | "you"
+            | "your"
             | "แก้"
             | "ปัญหา"
             | "วิธี"
             | "อย่างไร"
             | "ยังไง"
+            | "ทำไม"
+            | "อะไร"
+            | "คือ"
+            | "ครับ"
+            | "ค่ะ"
+            | "นะคะ"
+            | "หน่อย"
     )
 }
 
@@ -695,8 +1152,8 @@ fn looks_like_python_failure(normalized: &str) -> bool {
 
 fn make_excerpt(body: &str, terms: &[String], code: Option<&str>) -> String {
     // Detect multiline secrets before paragraph selection can discard their markers.
-    let redacted = crate::security::redact_sensitive(body);
-    let body = redacted.as_str();
+    let redacted = crate::security::redact_sensitive_cow(body);
+    let body = redacted.as_ref();
     let code = code.map(str::to_lowercase);
     let selected = body
         .split("\n\n")
@@ -1190,5 +1647,109 @@ mod tests {
         assert_eq!(thai[0].title, "พอร์ตถูกใช้งานอยู่แล้ว");
         assert!(thai[0].excerpt.contains("ถูกใช้งาน"));
         assert!(!thai[0].excerpt.contains("already in use"));
+    }
+
+    #[test]
+    fn thai_titles_hyphenated_tags_and_compound_underscore_identifiers_improve_recall() {
+        let index = KnowledgeIndex::build(vec![
+            document(
+                "thai-title",
+                "Detached HEAD",
+                "HEAD is detached.",
+                KnowledgeMetadata {
+                    title_th: Some("ไม่พบสาขาที่กำลังทำงาน".to_owned()),
+                    ..Default::default()
+                },
+            ),
+            document(
+                "hyphen-tag",
+                "Module cycle",
+                "Break the cycle.",
+                KnowledgeMetadata {
+                    tags: vec!["circular-import".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            document(
+                "snake-body",
+                "Worker status",
+                "Inspect task_queue before retrying.",
+                KnowledgeMetadata::default(),
+            ),
+        ]);
+
+        let thai_results = index.search("ไม่พบสาขาที่กำลังทำงาน");
+        assert_eq!(thai_results[0].document.metadata.id, "thai-title");
+        assert_eq!(thai_results[0].match_reason, "title match");
+
+        let hyphen_results = index.search("circular import");
+        assert_eq!(hyphen_results[0].document.metadata.id, "hyphen-tag");
+        assert!(
+            index
+                .search("import")
+                .iter()
+                .all(|r| r.document.metadata.id != "hyphen-tag")
+        );
+
+        let snake_results = index.search("task_queue retrying");
+        assert_eq!(snake_results[0].document.metadata.id, "snake-body");
+        assert_eq!(snake_results[0].matched_terms, 3);
+    }
+
+    #[test]
+    fn language_indexing_deduplicated_metadata_singular_stemming_and_idf_tiebreak() {
+        let index = KnowledgeIndex::build(vec![
+            document(
+                "lang-note",
+                "Lifetime closure guide",
+                "Move values carefully.",
+                KnowledgeMetadata {
+                    language: Some("rust".to_owned()),
+                    ..Default::default()
+                },
+            ),
+            document(
+                "stuffed",
+                "Common guide",
+                "common text",
+                KnowledgeMetadata {
+                    tags: vec!["common".into()],
+                    keywords: vec!["common".into()],
+                    category: Some("common".into()),
+                    tool: Some("common".into()),
+                    ..Default::default()
+                },
+            ),
+            document(
+                "two-terms",
+                "Common rareterm",
+                "Handles common and rareterm together.",
+                KnowledgeMetadata {
+                    tags: vec!["common".into(), "rareterm".into()],
+                    ..Default::default()
+                },
+            ),
+            document(
+                "container-doc",
+                "Docker container",
+                "Restart the docker container safely.",
+                KnowledgeMetadata {
+                    language: Some("docker".to_owned()),
+                    tags: vec!["container".into()],
+                    ..Default::default()
+                },
+            ),
+        ]);
+
+        let lang_results = index.search("Rust lifetime closure");
+        assert_eq!(lang_results[0].document.metadata.id, "lang-note");
+        assert_eq!(lang_results[0].matched_terms, 3);
+
+        let dedup_results = index.search("common rareterm");
+        assert_eq!(dedup_results[0].document.metadata.id, "two-terms");
+
+        let stem_results = index.search("Why should my docker containers restart?");
+        assert_eq!(stem_results[0].document.metadata.id, "container-doc");
+        assert_eq!(stem_results[0].matched_terms, stem_results[0].query_terms);
     }
 }

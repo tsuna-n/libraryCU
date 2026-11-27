@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 const SENSITIVE_KEYS: &[&str] = &[
     "api_key",
     "apikey",
@@ -21,31 +23,100 @@ const SENSITIVE_KEYS: &[&str] = &[
 /// Mask recognizable credentials while preserving line count and UTF-8 boundaries.
 /// Run on complete input before extracting passages or truncating context.
 pub fn redact_sensitive(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
+    redact_sensitive_cow(input).into_owned()
+}
+
+/// Like [`redact_sensitive`], returning a borrowed slice without allocation when nothing matches.
+pub fn redact_sensitive_cow(input: &str) -> Cow<'_, str> {
+    if !may_contain_sensitive(input) {
+        return Cow::Borrowed(input);
+    }
+    let mut output: Option<String> = None;
+    let mut copied = 0usize;
+    let mut line_start = 0usize;
     let mut inside_private_key = false;
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
     for line in input.split_inclusive('\n') {
         let body = line.trim_end_matches(['\r', '\n']);
         let ending = &line[body.len()..];
-        // ASCII folding leaves byte offsets unchanged for arbitrary Unicode.
-        let lowercase = body.to_ascii_lowercase();
-        if lowercase.contains("-----begin") && lowercase.contains("private key-----") {
+        let is_pk_marker = body.contains("-----") && contains_ascii_ci(body, b"private key-----");
+        if is_pk_marker && contains_ascii_ci(body, b"-----begin") {
             inside_private_key = true;
         }
         if inside_private_key {
-            output.push_str("[REDACTED PRIVATE KEY]");
-            if lowercase.contains("-----end") && lowercase.contains("private key-----") {
+            let out = output.get_or_insert_with(|| {
+                let mut s = String::with_capacity(input.len());
+                s.push_str(&input[..copied]);
+                s
+            });
+            out.push_str("[REDACTED PRIVATE KEY]");
+            out.push_str(ending);
+            if is_pk_marker && contains_ascii_ci(body, b"-----end") {
                 inside_private_key = false;
             }
         } else {
-            output.push_str(&redact_line(body));
+            spans.clear();
+            collect_line_spans(body, &mut spans);
+            if spans.is_empty() {
+                if let Some(out) = output.as_mut() {
+                    out.push_str(line);
+                }
+            } else {
+                merged.clear();
+                spans.sort_unstable();
+                for (start, end) in spans.drain(..) {
+                    if let Some(previous) = merged.last_mut()
+                        && start <= previous.1
+                    {
+                        previous.1 = previous.1.max(end);
+                    } else {
+                        merged.push((start, end));
+                    }
+                }
+                let out = output.get_or_insert_with(|| {
+                    let mut s = String::with_capacity(input.len());
+                    s.push_str(&input[..copied]);
+                    s
+                });
+                let mut line_copied = 0usize;
+                for (start, end) in merged.drain(..) {
+                    out.push_str(&body[line_copied..start]);
+                    out.push_str("[REDACTED]");
+                    line_copied = end;
+                }
+                out.push_str(&body[line_copied..]);
+                out.push_str(ending);
+            }
         }
-        output.push_str(ending);
+        line_start += line.len();
+        copied = line_start;
     }
-    output
+    match output {
+        Some(out) => Cow::Owned(out),
+        None => Cow::Borrowed(input),
+    }
 }
 
-fn redact_line(line: &str) -> String {
-    let mut spans = Vec::new();
+fn may_contain_sensitive(input: &str) -> bool {
+    input
+        .as_bytes()
+        .iter()
+        .any(|b| matches!(b, b'=' | b':' | b'-' | b'_'))
+        || contains_ascii_ci(input, b"bearer")
+        || contains_ascii_ci(input, b"basic")
+}
+
+fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
+    let h = haystack.as_bytes();
+    if needle_lower.is_empty() || h.len() < needle_lower.len() {
+        return false;
+    }
+    h.windows(needle_lower.len())
+        .any(|window| window.eq_ignore_ascii_case(needle_lower))
+}
+
+fn collect_line_spans(line: &str, spans: &mut Vec<(usize, usize)>) {
     // URI user information is sensitive even without a DATABASE_URL label.
     for (offset, _) in line.match_indices("://") {
         let start = offset + 3;
@@ -69,7 +140,7 @@ fn redact_line(line: &str) -> String {
                 // Decode percent escapes in credential names.
                 if let Some((key, value)) = pair.split_once('=')
                     && let Some((key, _)) = form_urlencoded::parse(key.as_bytes()).next()
-                    && is_sensitive_key(&key.to_ascii_lowercase().replace('-', "_"))
+                    && is_sensitive_key_raw(&key)
                     && !value.is_empty()
                     && value != "[REDACTED]"
                 {
@@ -94,8 +165,7 @@ fn redact_line(line: &str) -> String {
             cursor += 1;
         }
         let word = &line[start..cursor];
-        let key = word.to_ascii_lowercase().replace('-', "_");
-        if is_sensitive_key(&key) {
+        if is_sensitive_key_raw(word) {
             let mut value_start = cursor;
             // Quoted keys in JSON, YAML, TOML, and source object literals.
             if matches!(line.as_bytes().get(value_start), Some(b'\'' | b'"')) {
@@ -121,7 +191,7 @@ fn redact_line(line: &str) -> String {
                 }
             }
         }
-        if key == "bearer" || key == "basic" {
+        if word.eq_ignore_ascii_case("bearer") || word.eq_ignore_ascii_case("basic") {
             let value_start = skip_space(line, cursor);
             if value_start > cursor
                 && let Some(span) = value_span(line, value_start)
@@ -137,42 +207,65 @@ fn redact_line(line: &str) -> String {
             spans.push((start, cursor));
         }
     }
-
-    spans.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::new();
-    for (start, end) in spans {
-        if let Some(previous) = merged.last_mut()
-            && start <= previous.1
-        {
-            previous.1 = previous.1.max(end);
-        } else {
-            merged.push((start, end));
-        }
-    }
-    let mut output = String::with_capacity(line.len());
-    let mut copied = 0;
-    for (start, end) in merged {
-        output.push_str(&line[copied..start]);
-        output.push_str("[REDACTED]");
-        copied = end;
-    }
-    output.push_str(&line[copied..]);
-    output
 }
 
 fn identifier_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
 }
 
-fn is_sensitive_key(key: &str) -> bool {
-    SENSITIVE_KEYS.contains(&key)
-        || SENSITIVE_KEYS
+fn is_sensitive_key_raw(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    SENSITIVE_KEYS.iter().any(|sensitive| {
+        let s = sensitive.as_bytes();
+        // Exact match (case-insensitive, '-' treated as '_')
+        if bytes.len() == s.len()
+            && bytes.iter().zip(s).all(|(&a, &b)| {
+                let a = if a == b'-' {
+                    b'_'
+                } else {
+                    a.to_ascii_lowercase()
+                };
+                a == b
+            })
+        {
+            return true;
+        }
+        // Compact match (ignoring '_' and '-')
+        let mut bi = bytes
             .iter()
-            .any(|sensitive| key.replace('_', "") == sensitive.replace('_', ""))
-        || SENSITIVE_KEYS.iter().any(|suffix| {
-            key.strip_suffix(suffix)
-                .is_some_and(|prefix| prefix.ends_with('_'))
-        })
+            .map(|&c| {
+                if c == b'-' {
+                    b'_'
+                } else {
+                    c.to_ascii_lowercase()
+                }
+            })
+            .filter(|&c| c != b'_');
+        let mut si = s.iter().copied().filter(|&c| c != b'_');
+        loop {
+            match (bi.next(), si.next()) {
+                (Some(a), Some(b)) if a == b => {}
+                (None, None) => return true,
+                _ => return false,
+            }
+        }
+    }) || SENSITIVE_KEYS.iter().any(|sensitive| {
+        // Suffix after '_' or '-'
+        let s = sensitive.as_bytes();
+        if bytes.len() <= s.len() {
+            return false;
+        }
+        let split = bytes.len() - s.len();
+        matches!(bytes[split - 1], b'_' | b'-')
+            && bytes[split..].iter().zip(s).all(|(&a, &b)| {
+                let a = if a == b'-' {
+                    b'_'
+                } else {
+                    a.to_ascii_lowercase()
+                };
+                a == b
+            })
+    })
 }
 
 fn skip_space(line: &str, start: usize) -> usize {
@@ -262,5 +355,16 @@ mod tests {
             assert!(redacted.contains("model=public"));
             assert_eq!(redact_sensitive(&redacted), redacted);
         }
+    }
+
+    #[test]
+    fn redact_sensitive_cow_borrows_clean_text_without_allocation() {
+        let clean = "Rust E0382 borrow of moved value in src/main.rs:10";
+        assert!(matches!(redact_sensitive_cow(clean), Cow::Borrowed(_)));
+        let with_url = "Visit https://example.com/docs/page for details";
+        assert!(matches!(redact_sensitive_cow(with_url), Cow::Borrowed(_)));
+        let secret = "Authorization: Bearer tok-12345";
+        assert!(matches!(redact_sensitive_cow(secret), Cow::Owned(_)));
+        assert!(!redact_sensitive_cow(secret).contains("tok-12345"));
     }
 }

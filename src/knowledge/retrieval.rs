@@ -1,8 +1,16 @@
-use std::{collections::HashSet, path::Path};
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
 use anyhow::Result;
 
-use super::{InvalidDocument, KnowledgeIndex, SearchResult};
+use super::{
+    InvalidDocument, KnowledgeDocument, KnowledgeIndex, SearchResult,
+    index::{Candidate, candidate_is_adequate},
+};
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum RetrievalScope {
@@ -62,17 +70,297 @@ pub fn retrieve_with_scope(
     retrieve_documents(project, query, language, None, scope)
 }
 
-/// Explain's reader already bounds the log; retain its larger input contract.
-pub(crate) fn retrieve_diagnostic(
-    project: &Path,
-    input: &str,
-    diagnostic: &crate::diagnostics::Diagnostic,
-) -> Result<RetrievalReport> {
-    retrieve_diagnostic_with_scope(project, input, diagnostic, RetrievalScope::All)
+/// Validated, fingerprint-checked in-memory store + index session for interactive
+/// and long-lived callers (`mcp`, `tui`, `chat`). Automatically reloads if any
+/// watched knowledge store or project manifest changes on disk.
+pub struct KnowledgeSession {
+    project_root: PathBuf,
+    scope: RetrievalScope,
+    loaded: Option<CachedStore>,
 }
 
-pub(crate) fn retrieve_diagnostic_with_scope(
-    project: &Path,
+struct CachedStore {
+    fingerprint: StoreFingerprint,
+    project: crate::scanner::ProjectInfo,
+    index: KnowledgeIndex,
+    invalid: Vec<InvalidDocument>,
+    non_effective_ids: HashSet<String>,
+}
+
+#[derive(PartialEq, Eq)]
+struct StoreFingerprint {
+    entries: Vec<FingerprintEntry>,
+}
+
+#[derive(PartialEq, Eq)]
+struct FingerprintEntry {
+    path: PathBuf,
+    state: EntryState,
+}
+
+#[derive(PartialEq, Eq)]
+enum EntryState {
+    Absent,
+    InvalidOrSymlink,
+    Present {
+        is_dir: bool,
+        len: u64,
+        modified: Option<SystemTime>,
+        #[cfg(unix)]
+        ino: u64,
+        #[cfg(unix)]
+        ctime: i64,
+        #[cfg(unix)]
+        ctime_nsec: i64,
+        #[cfg(unix)]
+        mode: u32,
+    },
+}
+
+impl StoreFingerprint {
+    fn capture(project_root: &Path, scope: RetrievalScope) -> Self {
+        let mut entries = Vec::new();
+        Self::stat_path(project_root, &mut entries);
+        for manifest in [
+            "Cargo.toml",
+            "package.json",
+            "tsconfig.json",
+            "pyproject.toml",
+            "requirements.txt",
+            "go.mod",
+            "pom.xml",
+            "build.gradle",
+            "build.gradle.kts",
+            "Dockerfile",
+            "docker-compose.yml",
+            "docker-compose.yaml",
+            "compose.yml",
+            "compose.yaml",
+            "pnpm-lock.yaml",
+            "yarn.lock",
+            "package-lock.json",
+            "bun.lock",
+            "bun.lockb",
+            "src",
+            "app",
+            "lib",
+            "migrations",
+        ] {
+            Self::stat_path(&project_root.join(manifest), &mut entries);
+        }
+        Self::walk_tree(&project_root.join("knowledge"), &mut entries);
+        Self::walk_tree(&project_root.join(".lbc/knowledge"), &mut entries);
+        if scope == RetrievalScope::All {
+            Self::walk_tree(&super::storage::notes_dir(), &mut entries);
+            Self::walk_tree(&super::packages::data_dir(), &mut entries);
+        }
+        Self { entries }
+    }
+
+    fn stat_path(path: &Path, entries: &mut Vec<FingerprintEntry>) {
+        let state = match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => EntryState::InvalidOrSymlink,
+            Ok(meta) => Self::present_state(&meta),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => EntryState::Absent,
+            Err(_) => EntryState::InvalidOrSymlink,
+        };
+        entries.push(FingerprintEntry {
+            path: path.to_path_buf(),
+            state,
+        });
+    }
+
+    fn walk_tree(root: &Path, entries: &mut Vec<FingerprintEntry>) {
+        match fs::symlink_metadata(root) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                entries.push(FingerprintEntry {
+                    path: root.to_path_buf(),
+                    state: EntryState::InvalidOrSymlink,
+                });
+                return;
+            }
+            Ok(meta) if !meta.is_dir() => {
+                entries.push(FingerprintEntry {
+                    path: root.to_path_buf(),
+                    state: Self::present_state(&meta),
+                });
+                return;
+            }
+            Ok(meta) => {
+                entries.push(FingerprintEntry {
+                    path: root.to_path_buf(),
+                    state: Self::present_state(&meta),
+                });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                entries.push(FingerprintEntry {
+                    path: root.to_path_buf(),
+                    state: EntryState::Absent,
+                });
+                return;
+            }
+            Err(_) => {
+                entries.push(FingerprintEntry {
+                    path: root.to_path_buf(),
+                    state: EntryState::InvalidOrSymlink,
+                });
+                return;
+            }
+        }
+        for result in walkdir::WalkDir::new(root)
+            .follow_links(false)
+            .sort_by_file_name()
+        {
+            match result {
+                Ok(entry) => {
+                    if entry.depth() == 0 {
+                        continue;
+                    }
+                    let state = match entry.metadata() {
+                        Ok(meta) if meta.file_type().is_symlink() => EntryState::InvalidOrSymlink,
+                        Ok(meta) => Self::present_state(&meta),
+                        Err(_) => EntryState::InvalidOrSymlink,
+                    };
+                    entries.push(FingerprintEntry {
+                        path: entry.into_path(),
+                        state,
+                    });
+                }
+                Err(_) => {
+                    entries.push(FingerprintEntry {
+                        path: root.to_path_buf(),
+                        state: EntryState::InvalidOrSymlink,
+                    });
+                }
+            }
+        }
+    }
+
+    fn present_state(meta: &fs::Metadata) -> EntryState {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        EntryState::Present {
+            is_dir: meta.is_dir(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            #[cfg(unix)]
+            ctime: meta.ctime(),
+            #[cfg(unix)]
+            ctime_nsec: meta.ctime_nsec(),
+            #[cfg(unix)]
+            mode: meta.mode(),
+        }
+    }
+}
+
+impl KnowledgeSession {
+    pub fn new(project: &Path, scope: RetrievalScope) -> Result<Self> {
+        let project_root = crate::scanner::find_project_root(project)?;
+        Ok(Self {
+            project_root,
+            scope,
+            loaded: None,
+        })
+    }
+
+    pub fn project_root(&self) -> &Path {
+        &self.project_root
+    }
+
+    pub fn scope(&self) -> RetrievalScope {
+        self.scope
+    }
+
+    fn ensure_fresh(&mut self) -> Result<&CachedStore> {
+        let fingerprint = StoreFingerprint::capture(&self.project_root, self.scope);
+        let up_to_date = self
+            .loaded
+            .as_ref()
+            .is_some_and(|cached| cached.fingerprint == fingerprint);
+        if !up_to_date {
+            let project = crate::scanner::detect_project(&self.project_root)?;
+            let loaded = super::loader::load_all_documents_with_scope(&project.root, self.scope)?;
+            let mut effective = Vec::with_capacity(loaded.documents.len());
+            let mut non_effective_ids = HashSet::new();
+            for document in loaded.documents {
+                if document.effective {
+                    effective.push(document);
+                } else {
+                    non_effective_ids.insert(document.source_id);
+                }
+            }
+            let index = KnowledgeIndex::build(effective);
+            self.loaded = Some(CachedStore {
+                fingerprint,
+                project,
+                index,
+                invalid: loaded.invalid,
+                non_effective_ids,
+            });
+        }
+        Ok(self.loaded.as_ref().expect("cached store initialized"))
+    }
+
+    pub fn retrieve(&mut self, query: &str, language: &str) -> Result<RetrievalReport> {
+        validate_query(query)?;
+        let cached = self.ensure_fresh()?;
+        Ok(RetrievalReport {
+            results: search_index(&cached.index, query, language, None, &cached.project)?,
+            invalid: cached.invalid.clone(),
+        })
+    }
+
+    pub fn retrieve_diagnostic(
+        &mut self,
+        input: &str,
+        diagnostic: &crate::diagnostics::Diagnostic,
+    ) -> Result<RetrievalReport> {
+        let language = if input
+            .chars()
+            .any(|c| ('\u{0e00}'..='\u{0e7f}').contains(&c))
+        {
+            "th"
+        } else {
+            "en"
+        };
+        let cached = self.ensure_fresh()?;
+        Ok(RetrievalReport {
+            results: search_index(
+                &cached.index,
+                input,
+                language,
+                Some(diagnostic),
+                &cached.project,
+            )?,
+            invalid: cached.invalid.clone(),
+        })
+    }
+
+    pub fn documents(&mut self) -> Result<(&[KnowledgeDocument], &[InvalidDocument])> {
+        let cached = self.ensure_fresh()?;
+        Ok((cached.index.documents(), &cached.invalid))
+    }
+
+    pub fn inspect(&mut self, reference: &str) -> Result<&KnowledgeDocument> {
+        let cached = self.ensure_fresh()?;
+        if cached.non_effective_ids.contains(reference) {
+            anyhow::bail!(
+                "knowledge entry is overridden or invalid; inspect an effective ID returned by search"
+            );
+        }
+        super::storage::resolve_entry(cached.index.documents(), reference)
+    }
+
+    pub fn project_info(&mut self) -> Result<&crate::scanner::ProjectInfo> {
+        let cached = self.ensure_fresh()?;
+        Ok(&cached.project)
+    }
+}
+
+pub(crate) fn retrieve_diagnostic_for_project(
+    project: &crate::scanner::ProjectInfo,
     input: &str,
     diagnostic: &crate::diagnostics::Diagnostic,
     scope: RetrievalScope,
@@ -85,7 +373,7 @@ pub(crate) fn retrieve_diagnostic_with_scope(
     } else {
         "en"
     };
-    retrieve_documents(project, input, language, Some(diagnostic), scope)
+    retrieve_documents_for_project(project, input, language, Some(diagnostic), scope)
 }
 
 fn retrieve_documents(
@@ -96,6 +384,16 @@ fn retrieve_documents(
     scope: RetrievalScope,
 ) -> Result<RetrievalReport> {
     let project = crate::scanner::detect_project(project)?;
+    retrieve_documents_for_project(&project, query, language, diagnostic, scope)
+}
+
+fn retrieve_documents_for_project(
+    project: &crate::scanner::ProjectInfo,
+    query: &str,
+    language: &str,
+    diagnostic: Option<&crate::diagnostics::Diagnostic>,
+    scope: RetrievalScope,
+) -> Result<RetrievalReport> {
     let loaded = super::loader::load_all_documents_with_scope(&project.root, scope)?;
     let documents = loaded
         .documents
@@ -108,7 +406,7 @@ fn retrieve_documents(
             query,
             language,
             diagnostic,
-            &project,
+            project,
         )?,
         invalid: loaded.invalid,
     })
@@ -140,8 +438,9 @@ fn search_index(
     };
     if diagnostics.is_empty() || (diagnostic.is_none() && index.has_explicit_identifier(query)) {
         validate_query(query)?;
-        return Ok(index.search_with_project(query, language, project, select_results));
+        return Ok(index.search_with_project(query, language, project, select_candidates));
     }
+    let diagnostic_count = diagnostics.len();
     let mut combined = Vec::new();
     let mut seen = HashSet::new();
     for diagnostic in diagnostics {
@@ -158,22 +457,30 @@ fn search_index(
         validate_query(&focused)?;
         combined.extend(
             index
-                .search_with_project(&focused, language, project, |normalized, mut results| {
-                    if let Some(code) = diagnostic.code.as_deref() {
-                        let code = if diagnostic.source.as_deref() == Some("python") {
-                            code.rsplit('.').next().unwrap_or(code)
-                        } else {
-                            code
-                        };
-                        // Removing log noise must not turn an unsupported exception into a known fix.
-                        if !results.iter().any(|result| supports_code(result, code)) {
-                            results.retain(|result| {
-                                result.match_reason == super::index::PYTHON_ERROR_FALLBACK_REASON
-                            });
+                .search_with_project(
+                    &focused,
+                    language,
+                    project,
+                    |normalized, idx, mut candidates| {
+                        if let Some(code) = diagnostic.code.as_deref() {
+                            let code = if diagnostic.source.as_deref() == Some("python") {
+                                code.rsplit('.').next().unwrap_or(code)
+                            } else {
+                                code
+                            };
+                            // Removing log noise must not turn an unsupported exception into a known fix.
+                            if !candidates.iter().any(|candidate| {
+                                supports_code_in_doc(idx, candidate.position, code)
+                            }) {
+                                candidates.retain(|candidate| {
+                                    candidate.match_reason
+                                        == super::index::PYTHON_ERROR_FALLBACK_REASON
+                                });
+                            }
                         }
-                    }
-                    select_results(normalized, results)
-                })
+                        select_candidates(normalized, idx, candidates)
+                    },
+                )
                 .into_iter()
                 .map(|mut result| {
                     result.ranking_reasons.push("diagnostic message".to_owned());
@@ -182,26 +489,47 @@ fn search_index(
                 .filter(|result| seen.insert(result.source_id.clone())),
         );
     }
+    if diagnostic_count > 1 && combined.len() > 1 {
+        combined.sort_by(|left, right| {
+            is_adequate(right)
+                .cmp(&is_adequate(left))
+                .then_with(|| {
+                    (right.match_reason == "exact error code")
+                        .cmp(&(left.match_reason == "exact error code"))
+                })
+                .then_with(|| {
+                    (right.match_reason == "exact identifier")
+                        .cmp(&(left.match_reason == "exact identifier"))
+                })
+                .then_with(|| {
+                    (right.match_reason == "title match").cmp(&(left.match_reason == "title match"))
+                })
+                .then_with(|| right.score.cmp(&left.score))
+                .then_with(|| left.document.title.cmp(&right.document.title))
+                .then_with(|| left.source_id.cmp(&right.source_id))
+                .then_with(|| left.source_locator.cmp(&right.source_locator))
+        });
+    }
     Ok(combined)
 }
 
-fn supports_code(result: &SearchResult, code: &str) -> bool {
+fn supports_code_in_doc(index: &KnowledgeIndex, position: usize, code: &str) -> bool {
     let code = code.to_lowercase();
-    result
-        .document
-        .metadata
-        .error_code
-        .as_deref()
-        .is_some_and(|value| value.eq_ignore_ascii_case(&code))
-        || result
-            .document
+    let doc = &index.documents()[position];
+    index
+        .error_code_lower(position)
+        .is_some_and(|value| value == code)
+        || doc
             .metadata
             .keywords
             .iter()
-            .chain(&result.document.metadata.tags)
+            .chain(&doc.metadata.tags)
             .any(|value| super::index::contains_term(&value.to_lowercase(), &code))
-        || super::index::contains_term(&result.document.title.to_lowercase(), &code)
-        || super::index::contains_term(&result.document.body.to_lowercase(), &code)
+        || super::index::contains_term(index.title_lower(position), &code)
+        || index
+            .title_th_lower(position)
+            .is_some_and(|th| super::index::contains_term(th, &code))
+        || super::index::contains_term(index.body_lower(position), &code)
 }
 
 pub fn is_adequate(result: &SearchResult) -> bool {
@@ -222,13 +550,17 @@ pub(crate) fn supporting_results(results: &[SearchResult]) -> impl Iterator<Item
     })
 }
 
-fn select_results(normalized: &str, mut results: Vec<SearchResult>) -> Vec<SearchResult> {
-    let known_codes: Vec<_> = results
+fn select_candidates(
+    normalized: &str,
+    index: &KnowledgeIndex,
+    mut candidates: Vec<Candidate>,
+) -> Vec<Candidate> {
+    let docs = index.documents();
+    let known_codes: Vec<&str> = candidates
         .iter()
-        .filter_map(|result| result.document.metadata.error_code.as_ref())
-        .map(|code| code.to_lowercase())
+        .filter_map(|candidate| index.error_code_lower(candidate.position))
         .collect();
-    let required_codes: Vec<_> = normalized
+    let required_codes: Vec<&str> = normalized
         .split(|c: char| !c.is_alphanumeric() && c != '_')
         .filter(|word| {
             word.starts_with("err_")
@@ -243,64 +575,65 @@ fn select_results(normalized: &str, mut results: Vec<SearchResult>) -> Vec<Searc
                 })
         })
         .collect();
-    let matches_id = |result: &SearchResult| {
-        super::index::contains_identifier(normalized, &result.source_id.to_lowercase())
-            || normalized == result.document.metadata.id.to_lowercase()
+    let matches_id = |candidate: &Candidate| {
+        super::index::contains_identifier(normalized, index.source_id_lower(candidate.position))
+            || normalized == index.id_lower(candidate.position)
     };
-    let explicit_id = results.iter().any(&matches_id);
-    let exact_codes: Vec<_> = results
+    let explicit_id = candidates.iter().any(&matches_id);
+    let exact_codes: Vec<&str> = candidates
         .iter()
-        .filter(|r| r.match_reason == "exact error code")
-        .filter_map(|r| r.document.metadata.error_code.as_ref())
-        .map(|code| code.to_lowercase())
+        .filter(|c| c.match_reason == "exact error code")
+        .filter_map(|c| index.error_code_lower(c.position))
         .collect();
-    results.retain(|result| {
-        if result.match_reason == super::index::PYTHON_ERROR_FALLBACK_REASON {
+    candidates.retain(|candidate| {
+        if candidate.match_reason == super::index::PYTHON_ERROR_FALLBACK_REASON {
             return true;
         }
         if explicit_id {
-            return matches_id(result);
+            return matches_id(candidate);
         }
-        is_adequate(result)
-            && (result.match_reason == "exact error code"
+        let doc = &docs[candidate.position];
+        candidate_is_adequate(candidate)
+            && (candidate.match_reason == "exact error code"
                 || required_codes.is_empty()
                 || required_codes
                     .iter()
-                    .any(|code| supports_code(result, code)))
+                    .any(|code| supports_code_in_doc(index, candidate.position, code)))
             && (exact_codes.is_empty()
-                || result.match_reason == "exact error code"
+                || candidate.match_reason == "exact error code"
                 || exact_codes.iter().any(|code| {
-                    super::index::contains_term(&result.document.title.to_lowercase(), code)
-                        || (result.document.metadata.error_code.is_none()
-                            && super::index::contains_term(&result.document.body.to_lowercase(), code))
+                    super::index::contains_term(index.title_lower(candidate.position), code)
+                        || index
+                            .title_th_lower(candidate.position)
+                            .is_some_and(|th| super::index::contains_term(th, code))
+                        || (doc.metadata.error_code.is_none()
+                            && super::index::contains_term(
+                                index.body_lower(candidate.position),
+                                code,
+                            ))
                 })
                 // A broad exception class can have a more specific untyped symptom note.
-                || (result.document.metadata.error_code.is_none()
+                || (doc.metadata.error_code.is_none()
                     && exact_codes
                         .iter()
                         .any(|code| code.ends_with("error") || code.ends_with("exception"))
-                    && result
-                        .document
+                    && doc
                         .metadata
                         .keywords
                         .iter()
-                        .chain(&result.document.metadata.tags)
+                        .chain(&doc.metadata.tags)
                         .any(|phrase| {
                             phrase.split_whitespace().count() > 1
                                 && super::index::contains_term(normalized, &phrase.to_lowercase())
                         })))
     });
     if !explicit_id && exact_codes.is_empty() {
-        let mut phrases: Vec<_> = results
+        let mut phrases: Vec<String> = candidates
             .iter()
-            .filter(|result| is_adequate(result))
-            .flat_map(|result| {
-                result
-                    .document
-                    .metadata
-                    .keywords
-                    .iter()
-                    .chain(&result.document.metadata.tags)
+            .filter(|candidate| candidate_is_adequate(candidate))
+            .flat_map(|candidate| {
+                let doc = &docs[candidate.position];
+                doc.metadata.keywords.iter().chain(&doc.metadata.tags)
             })
             .filter(|phrase| {
                 phrase.contains(' ')
@@ -319,20 +652,22 @@ fn select_results(normalized: &str, mut results: Vec<SearchResult>) -> Vec<Searc
         phrases.retain(|phrase| phrase.chars().count() == longest_phrase);
         let tool_is_named =
             |tool: &str| super::index::contains_term(normalized, &tool.to_lowercase());
-        let named_runtimes: HashSet<_> = results
+        let named_runtimes: HashSet<_> = candidates
             .iter()
-            .filter(|result| longest_phrase == 0 && result.query_terms > 1 && is_adequate(result))
-            .filter_map(|result| {
-                let metadata = &result.document.metadata;
+            .filter(|candidate| {
+                longest_phrase == 0 && candidate.query_terms > 1 && candidate_is_adequate(candidate)
+            })
+            .filter_map(|candidate| {
+                let metadata = &docs[candidate.position].metadata;
                 let tool = metadata.tool.as_deref()?;
                 let language = metadata.language.as_deref()?;
                 (language.eq_ignore_ascii_case(tool) && tool_is_named(tool))
                     .then(|| language.to_lowercase())
             })
             .collect();
-        let tool_is_supported = |result: &SearchResult| {
-            let metadata = &result.document.metadata;
-            result.match_reason == "title match"
+        let tool_is_supported = |candidate: &Candidate| {
+            let metadata = &docs[candidate.position].metadata;
+            candidate.match_reason == "title match"
                 || named_runtimes.is_empty()
                 || !metadata
                     .language
@@ -340,49 +675,49 @@ fn select_results(normalized: &str, mut results: Vec<SearchResult>) -> Vec<Searc
                     .is_some_and(|language| named_runtimes.contains(&language.to_lowercase()))
                 || metadata.tool.as_deref().is_none_or(tool_is_named)
         };
-        let lexical_score = |result: &SearchResult| {
-            result.score
-                - super::index::source_weight(&result.document.source)
-                - super::index::project_context_weight(result)
+        let lexical_score = |candidate: &Candidate| {
+            candidate.score - candidate.source_weight - candidate.project_context_weight
         };
-        let best_score = results
+        let best_score = candidates
             .iter()
-            .filter(|result| is_adequate(result) && tool_is_supported(result))
+            .filter(|candidate| candidate_is_adequate(candidate) && tool_is_supported(candidate))
             .map(&lexical_score)
             .max()
             .unwrap_or(0);
-        results.retain(|result| {
-            !is_adequate(result)
-                || result.match_reason == "title match"
+        candidates.retain(|candidate| {
+            let doc = &docs[candidate.position];
+            !candidate_is_adequate(candidate)
+                || candidate.match_reason == "title match"
                 || if longest_phrase > 0 {
                     // A recorded symptom is equally valid in Markdown and metadata.
                     phrases.iter().any(|phrase| {
-                        result
-                            .document
-                            .metadata
+                        doc.metadata
                             .keywords
                             .iter()
-                            .chain(&result.document.metadata.tags)
+                            .chain(&doc.metadata.tags)
                             .any(|value| value.to_lowercase() == *phrase)
                             || super::index::contains_term(
-                                &result.document.title.to_lowercase(),
+                                index.title_lower(candidate.position),
                                 phrase,
                             )
+                            || index
+                                .title_th_lower(candidate.position)
+                                .is_some_and(|th| super::index::contains_term(th, phrase))
                             || super::index::contains_term(
-                                &result.document.body.to_lowercase(),
+                                index.body_lower(candidate.position),
                                 phrase,
                             )
                     })
                 } else {
                     // Broad runtime overlap alone does not support a tool-specific supplement.
-                    tool_is_supported(result)
-                        && (result.kind == "concept" || lexical_score(result) * 3 >= best_score * 2)
+                    tool_is_supported(candidate)
+                        && (doc.kind == "concept" || lexical_score(candidate) * 3 >= best_score * 2)
                 }
         });
     }
-    let has_evidence = results.iter().any(is_adequate);
-    results.retain(|result| !has_evidence || is_adequate(result));
-    results
+    let has_evidence = candidates.iter().any(candidate_is_adequate);
+    candidates.retain(|candidate| !has_evidence || candidate_is_adequate(candidate));
+    candidates
 }
 
 #[cfg(test)]
@@ -400,7 +735,7 @@ mod tests {
     }
 
     fn selected(index: &KnowledgeIndex, query: &str) -> Vec<SearchResult> {
-        index.search_with_project(query, "en", &Default::default(), select_results)
+        index.search_with_project(query, "en", &Default::default(), select_candidates)
     }
 
     #[test]
@@ -866,5 +1201,67 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn cross_diagnostic_results_rank_exact_code_ahead_of_generic_wrapper() {
+        let notes = index(&[
+            (
+                "cargo.md",
+                "---\nid: cargo-compile\nlanguage: rust\ntool: cargo\ntags: [cargo, compile]\n---\n# Cargo build could not compile\n\nCheck cargo compile output.",
+            ),
+            (
+                "e0308.md",
+                "---\nid: e0308\nerror_code: E0308\nlanguage: rust\n---\n# Mismatched types\n\nBorrow the value.",
+            ),
+        ]);
+        let input =
+            "error: could not compile `app`\nerror[E0308]: mismatched types\n --> src/main.rs:4:5";
+        let results = search_index(&notes, input, "en", None, &Default::default()).unwrap();
+        assert_eq!(results[0].document.metadata.id, "e0308");
+        assert_eq!(results[0].match_reason, "exact error code");
+    }
+
+    #[test]
+    fn knowledge_session_reuses_cache_and_invalidates_when_store_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path().join(".lbc/knowledge");
+        std::fs::create_dir_all(&store).unwrap();
+        let note_path = store.join("alpha.md");
+        std::fs::write(
+            &note_path,
+            "---\nid: alpha\n---\n# Alpha note\n\nOriginal alpha solution.",
+        )
+        .unwrap();
+
+        let mut session = KnowledgeSession::new(root.path(), RetrievalScope::Project).unwrap();
+        let first = session.retrieve("alpha solution", "en").unwrap();
+        assert_eq!(first.results.len(), 1);
+        assert!(first.results[0].excerpt.contains("Original alpha"));
+
+        // Cached repeat hit
+        let second = session.retrieve("alpha solution", "en").unwrap();
+        assert_eq!(second.results[0].source_id, "project:alpha");
+
+        // Modify on disk and add another note; fingerprint must invalidate cleanly.
+        std::fs::write(
+            &note_path,
+            "---\nid: alpha\n---\n# Alpha note\n\nUpdated alpha solution with longer text.",
+        )
+        .unwrap();
+        std::fs::write(
+            store.join("beta.md"),
+            "---\nid: beta\n---\n# Beta note\n\nBeta recovery guide.",
+        )
+        .unwrap();
+
+        let updated = session.retrieve("alpha solution", "en").unwrap();
+        assert!(updated.results[0].excerpt.contains("Updated alpha"));
+        let beta = session.retrieve("beta recovery", "en").unwrap();
+        assert_eq!(beta.results[0].source_id, "project:beta");
+        assert_eq!(session.inspect("project:beta").unwrap().metadata.id, "beta");
+
+        std::fs::remove_file(store.join("beta.md")).unwrap();
+        assert!(session.inspect("project:beta").is_err());
     }
 }

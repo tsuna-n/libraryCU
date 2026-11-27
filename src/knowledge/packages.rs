@@ -328,24 +328,121 @@ pub(super) fn load_verified_package(
 
 fn read_verified_package(package_root: &Path) -> Result<(String, Vec<(String, String)>)> {
     crate::security::files::reject_symlinks(package_root)?;
-    let installed_paths = validate_installed_tree(package_root)?;
     let checksum_path = package_root.join(CHECKSUM_FILE);
-    let content = crate::security::files::read_text(&checksum_path, MAX_CHECKSUM_BYTES)
+    let checksum_content = crate::security::files::read_text(&checksum_path, MAX_CHECKSUM_BYTES)
         .with_context(|| {
             format!(
                 "missing or unreadable package checksum manifest at {}",
                 checksum_path.display()
             )
         })?;
-    let documents = read_documents(package_root)?;
-    let manifest =
-        crate::security::files::read_text(&package_root.join(MANIFEST_FILE), 256 * 1024)?;
-    let expected = package_checksums(&manifest, &documents);
-    if !expected.keys().eq(&installed_paths) {
+    let mut manifest: Option<String> = None;
+    let mut documents = Vec::new();
+    let mut actual_digests: BTreeMap<String, [u8; 32]> = BTreeMap::new();
+
+    for entry in WalkDir::new(package_root).follow_links(false) {
+        let entry = entry.with_context(|| format!("failed to walk {}", package_root.display()))?;
+        if entry.depth() == 0 || entry.file_type().is_dir() {
+            continue;
+        }
+        if !entry.file_type().is_file() {
+            bail!(
+                "package contains an unsupported file: {}",
+                entry.path().display()
+            );
+        }
+        let relative_path = entry
+            .path()
+            .strip_prefix(package_root)
+            .context("package file escaped its root")?;
+        if !relative_path
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+        {
+            bail!("unsafe package document path {}", entry.path().display());
+        }
+        let relative_str = relative_path
+            .to_str()
+            .filter(|path| !path.contains(['\n', '\r']))
+            .context("package file path must be valid UTF-8 without newlines")?;
+        let normalized = relative_str.replace('\\', "/");
+        if normalized == CHECKSUM_FILE {
+            continue;
+        }
+        if normalized == MANIFEST_FILE {
+            let text = crate::security::files::read_text(entry.path(), 256 * 1024)?;
+            actual_digests.insert(normalized, sha256_bytes(text.as_bytes()));
+            manifest = Some(text);
+            continue;
+        }
+        if !normalized.ends_with(".md") {
+            bail!("unexpected installed package file {normalized}");
+        }
+        let content = crate::security::files::read_text(entry.path(), 256 * 1024)
+            .with_context(|| format!("failed to read {}", entry.path().display()))?;
+        actual_digests.insert(normalized, sha256_bytes(content.as_bytes()));
+        documents.push((relative_str.to_owned(), content));
+    }
+    let manifest = manifest.context("missing package.toml manifest")?;
+    let declared = parse_declared_checksums(&checksum_content)?;
+    if !actual_digests.keys().eq(declared.keys()) {
         bail!("package checksum manifest does not match installed package files");
     }
-    verify_checksums(&content, &expected)?;
+    for (path, digest) in &actual_digests {
+        if declared.get(path.as_str()) != Some(digest) {
+            bail!("package checksum mismatch for {path}");
+        }
+    }
+    documents.sort();
     Ok((manifest, documents))
+}
+
+fn parse_declared_checksums(content: &str) -> Result<BTreeMap<String, [u8; 32]>> {
+    let mut declared = BTreeMap::new();
+    for (index, line) in content.lines().enumerate() {
+        let (digest_hex, relative) = line
+            .split_once("  ")
+            .with_context(|| format!("invalid checksum line {}", index + 1))?;
+        let digest = decode_sha256_hex(digest_hex)
+            .with_context(|| format!("invalid SHA-256 digest on checksum line {}", index + 1))?;
+        let relative = Path::new(relative);
+        if relative.as_os_str().is_empty()
+            || !relative
+                .components()
+                .all(|component| matches!(component, std::path::Component::Normal(_)))
+        {
+            bail!("unsafe checksum path on line {}", index + 1);
+        }
+        let key = relative.to_string_lossy().replace('\\', "/");
+        if declared.insert(key.clone(), digest).is_some() {
+            bail!("duplicate checksum entry for {key}");
+        }
+    }
+    Ok(declared)
+}
+
+fn decode_sha256_hex(hex: &str) -> Result<[u8; 32]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        bail!("expected 64 hex characters");
+    }
+    let hex_val = |b: u8| -> Result<u8> {
+        match b {
+            b'0'..=b'9' => Ok(b - b'0'),
+            b'a'..=b'f' => Ok(b - b'a' + 10),
+            b'A'..=b'F' => Ok(b - b'A' + 10),
+            _ => bail!("non-hex character"),
+        }
+    };
+    let mut out = [0u8; 32];
+    for (i, chunk) in bytes.as_chunks::<2>().0.iter().enumerate() {
+        out[i] = (hex_val(chunk[0])? << 4) | hex_val(chunk[1])?;
+    }
+    Ok(out)
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
 }
 
 fn verify_checksums(content: &str, expected: &BTreeMap<String, String>) -> Result<()> {
@@ -435,10 +532,14 @@ fn encode_checksums(checksums: &BTreeMap<String, String>) -> String {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 /// Collect and validate every markdown document below the package root.

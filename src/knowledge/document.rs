@@ -69,58 +69,107 @@ impl KnowledgeDocument {
         if self.kind != "troubleshooting" {
             return None;
         }
-        let body = crate::security::redact_sensitive(&self.body);
-        let section = |name: &str| -> Option<String> {
-            let heading = format!("## {name}");
-            let mut active = false;
-            let mut fence: Option<(char, usize)> = None;
-            let mut lines = Vec::new();
-            for line in body.lines() {
-                let trimmed = line.trim_start();
-                if fence.is_none() {
-                    if trimmed.eq_ignore_ascii_case(&heading) {
-                        active = true;
-                        continue;
-                    }
-                    if active && (trimmed.starts_with("# ") || trimmed.starts_with("## ")) {
-                        break;
-                    }
+        let body = crate::security::redact_sensitive_cow(&self.body);
+        let mut problem = String::new();
+        let mut solution = String::new();
+        let mut verification = String::new();
+        #[derive(Copy, Clone, Eq, PartialEq)]
+        enum Section {
+            None,
+            Problem,
+            Solution,
+            Verification,
+            Done,
+        }
+        let mut current = Section::None;
+        let mut found_problem = false;
+        let mut found_solution = false;
+        let mut found_verification = false;
+        let mut fence: Option<(char, usize)> = None;
+
+        for line in body.lines() {
+            let trimmed = line.trim_start();
+            if fence.is_none() {
+                if trimmed.eq_ignore_ascii_case("## Problem") {
+                    current = Section::Problem;
+                    found_problem = true;
+                    continue;
                 }
-                if active {
-                    lines.push(line);
+                if trimmed.eq_ignore_ascii_case("## Solution") {
+                    current = Section::Solution;
+                    found_solution = true;
+                    continue;
                 }
-                if let Some(marker @ ('`' | '~')) = trimmed.chars().next() {
-                    let length = trimmed.chars().take_while(|c| *c == marker).count();
-                    if length >= 3 {
-                        match fence {
-                            None => fence = Some((marker, length)),
-                            Some((open, count))
-                                if marker == open
-                                    && length >= count
-                                    && trimmed[length..].trim().is_empty() =>
-                            {
-                                fence = None
-                            }
-                            _ => {}
+                if trimmed.eq_ignore_ascii_case("## Verification") {
+                    current = Section::Verification;
+                    found_verification = true;
+                    continue;
+                }
+                if current != Section::None
+                    && (trimmed.starts_with("# ") || trimmed.starts_with("## "))
+                {
+                    current = Section::Done;
+                }
+            }
+            match current {
+                Section::Problem => {
+                    if !problem.is_empty() {
+                        problem.push('\n');
+                    }
+                    problem.push_str(line);
+                }
+                Section::Solution => {
+                    if !solution.is_empty() {
+                        solution.push('\n');
+                    }
+                    solution.push_str(line);
+                }
+                Section::Verification => {
+                    if !verification.is_empty() {
+                        verification.push('\n');
+                    }
+                    verification.push_str(line);
+                }
+                Section::None | Section::Done => {}
+            }
+            if let Some(marker @ ('`' | '~')) = trimmed.chars().next() {
+                let length = trimmed.chars().take_while(|c| *c == marker).count();
+                if length >= 3 {
+                    match fence {
+                        None => fence = Some((marker, length)),
+                        Some((open, count))
+                            if marker == open
+                                && length >= count
+                                && trimmed[length..].trim().is_empty() =>
+                        {
+                            fence = None
                         }
+                        _ => {}
                     }
                 }
             }
-            let text = lines.join("\n");
-            let text = text.trim();
-            if text.is_empty() {
+        }
+        let finish = |found: bool, text: String| -> Option<String> {
+            if !found {
                 return None;
             }
-            let mut bounded: String = text.chars().take(1_000).collect();
-            if text.chars().count() > 1_000 {
-                bounded.push('…');
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return None;
             }
-            Some(bounded)
+            for (count, (idx, _)) in trimmed.char_indices().enumerate() {
+                if count == 1_000 {
+                    let mut bounded = trimmed[..idx].to_owned();
+                    bounded.push('…');
+                    return Some(bounded);
+                }
+            }
+            Some(trimmed.to_owned())
         };
         Some(TroubleshootingDetails {
-            problem: section("Problem")?,
-            solution: section("Solution")?,
-            recorded_verification: section("Verification"),
+            problem: finish(found_problem, problem)?,
+            solution: finish(found_solution, solution)?,
+            recorded_verification: finish(found_verification, verification),
         })
     }
 }
