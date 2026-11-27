@@ -1,5 +1,6 @@
 pub mod ask;
 pub mod chat;
+pub mod completions;
 pub mod config;
 pub mod doctor;
 pub mod entries;
@@ -13,3 +14,4 @@ pub mod scan;
 pub mod search;
 pub mod setup;
 pub mod transfer;
+pub mod tui;

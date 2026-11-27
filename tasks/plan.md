@@ -1,34 +1,46 @@
-# Installation and first-run setup
+# Terminal experience implementation plan
 
-Implement the user's three onboarding tasks on the existing 0.5.0 worktree.
-Do not push, tag or publish. Preserve the earlier release fixes and security gates.
+## Scope assessed before implementation
+
+Deliver shell completion and a minimum usable, read-only `lbc tui` browser.
+The existing search/list/inspect commands, JSON schemas, limits, exit codes and
+noninteractive behavior remain unchanged. No retrieval engine, AI flow, editor,
+store format, installer or profile mutation is added.
+
+- Generate completions from Clap using `clap_complete` for Bash, Zsh, Fish and
+  PowerShell; document opt-in activation and regeneration after upgrades.
+- TUI lists effective entries; `/` edits a query, Enter searches using the same
+  retrieval/language/adequacy rules as `search`. Arrow keys select, Enter inspects,
+  Escape returns, `l` lists and `q`/Ctrl-C quits. Inspect scrolls the full body.
+- Display title, source, locator and a bounded preview. Render plain Markdown,
+  remove terminal control characters and redact secrets. Respect `NO_COLOR` and
+  `--no-color` with a plain, non-clearing display.
+- Reuse `console`, already pulled in by `dialoguer`; no full TUI framework.
+  Require interactive stdin and stdout before reading config or knowledge.
+- Reuse `retrieve_with_language`, `load_all_documents` and `inspect_entry` without
+  changing the retrieval engine or storage formats.
 
 ## Contracts and ownership
 
-1. Installer agent owns `install.sh`, `install.ps1`, `tests/install.rs`.
-   Add explicit local-archive plus trusted SHA-256 mode; verify before extraction
-   or prefix changes. Existing source/bundled modes remain compatible. Binary
-   installation needs neither Rust nor Python. Uninstall preserves knowledge and
-   configuration. Test bad hashes, unsafe archives, PATH and actual binary cycles.
-2. Setup agent owns CLI/config modules and `tests/cli/setup.rs` (parent test module
-   registration only). Add `setup`, `--yes`, `--project`, `--provider`, `--model`,
-   `--base-url`, and `--json`. Default new configuration to offline, preserve
-   existing TOML fields, use private locked atomic writes, validate/reload, and
-   initialize established project/personal knowledge directories. No key prompts,
-   key persistence, or provider connections. Test cancellation, no-mutation errors,
-   repeated runs, secret rejection and offline knowledge use.
-3. Documentation agent owns README and installation/quick-start/reference docs.
-   Lead with the three real CLI commands, preserve detailed existing documentation
-   under docs, document Windows/Linux/macOS and the current missing-assets limit.
-4. Root owns integration, independent reviews, full validation and final report.
-   No concurrent file edits; review handoffs precede integration edits.
+1. Completion agent: `src/cli/commands/completions.rs`, `tests/completions.rs`,
+   `docs/shell-completion.md`. Expose `CompletionArgs` and `run`.
+2. Root: dependencies/lock, CLI registration/dispatch, TUI module/tests and user
+   documentation. Never edit agent-owned files concurrently.
+3. Independent reviewer after integration: read-only review and findings.
 
-## Verification
+## Ordered slices and verification
 
-- Focused regressions, then fmt/check/strict Clippy/full locked tests.
-- Release build, CLI tests against it, real verified Linux archive install/setup/
-  capture/search/explain/uninstall, and unchanged fixed retrieval baseline.
-- Existing security/release fixtures and dependency checks where affected.
-- Report native Windows/macOS execution as unverified unless actually run.
-- Record final results in `docs/onboarding-validation.md`; do not infer production
-  readiness from local tests or replace the earlier dated release receipt.
+1. Integrate completion generator; test four shells, nested commands/flags,
+   help, invalid shells and independence from config/stores.
+2. Implement opt-in TUI; test navigation, empty/no-match states, validation,
+   safe rendering and piped-input/output rejection.
+3. Document controls and limits. Run PTY search/list/inspect/quit smoke tests,
+   existing CLI JSON regressions, fmt, strict Clippy, locked tests and build.
+   Review independently, fix confirmed findings, summarize and stop.
+
+## Risks and limits
+
+One new completion crate; `console` becomes direct without adding a terminal
+stack. Search runs on Enter through the existing core, avoiding per-key retrieval.
+Resize is picked up on the next key. Report native Windows/macOS behavior and
+unavailable shells as unverified. No push, publication or release work.

@@ -24,6 +24,22 @@ empty input, and retains the 2 MB input bound. For large or sensitive text,
 prefer stdin or a saved log over process arguments. Optional [VS Code and Neovim
 examples](editor-integration.md) send selections and logs without shell evaluation.
 
+## Terminal browser and completion
+
+`lbc tui [--project PATH]` opens an optional, read-only Search/List/Inspect browser.
+It uses the existing knowledge loader and retrieval core. `/` edits a query,
+Enter submits it, Up/Down selects a result, Enter inspects its full body, Escape
+returns, `l` lists and `q` or Ctrl-C quits. Title, source and preview appear while
+browsing. See [controls, terminal requirements and limits](terminal-experience.md).
+
+`lbc completions bash|zsh|fish|powershell` prints a script generated from the
+current command definitions, including subcommands and flags. Load it using the
+[shell-specific activation instructions](shell-completion.md), and regenerate
+saved scripts after upgrading. No configuration or profile files are changed.
+
+Neither command changes existing command behavior. TUI requires interactive
+stdin and stdout; use `search`, `list` and `inspect` with `--json` for pipelines.
+
 ## Output and troubleshooting
 
 `--quiet` (`-q`) hides optional warnings, keeping command results,
@@ -510,6 +526,8 @@ Refused applications exit nonzero.
   and qualified IDs work in place. Keep an existing authenticated proposal's
   project location and private recovery key if you still need to apply it.
 - Give external agents access through [CLI JSON or read-only MCP](mcp.md).
+  Shell completion scripts generated before the upgrade can be regenerated
+  with `lbc completions`.
 
 ## English and Thai output
 

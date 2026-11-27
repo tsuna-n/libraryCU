@@ -22,6 +22,8 @@ mod output;
 mod setup;
 #[path = "cli/transfer.rs"]
 mod transfer;
+#[path = "cli/tui.rs"]
+mod tui;
 
 #[test]
 fn explain_broader_diagnostics_provides_known_guidance_without_claiming_verification() {

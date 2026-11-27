@@ -1,7 +1,6 @@
-# Installation and first-run setup
+# Terminal experience
 
-- [x] Archive validation and installer/PATH regressions.
-- [x] Safe offline-first setup and compatibility/security regressions.
-- [x] README, OS installation guide and five-minute quick start.
-- [x] Independent review and integration fixes.
-- [x] Full local checks, release-binary smoke tests and honest evidence report.
+- [x] Generate four shell completions from Clap and document activation.
+- [x] Implement and test the minimum read-only Search/List/Inspect TUI.
+- [x] Preserve and verify headless/JSON behavior and terminal cleanup.
+- [x] Complete docs, independent review, formatting, Clippy, tests and build.

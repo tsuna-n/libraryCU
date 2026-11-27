@@ -102,6 +102,10 @@ upward for a project root.
 
 The everyday commands are `learn`, `add`, `search`, `ask`, `inspect`, `edit`,
 and `explain`. Try `lbc --help` or `lbc COMMAND --help`.
+For an optional keyboard browser, run `lbc tui`: `/` searches, arrows select,
+Enter inspects, and `q` quits. [TUI controls and limits](docs/terminal-experience.md).
+Enable [shell completion](docs/shell-completion.md) with `lbc completions bash`,
+`zsh`, `fish`, or `powershell`; the guide shows how to load the generated script.
 `fix` offers local diagnostic guidance. `apply-proposal` and `rollback` remain
 available for compatible saved proposals and recovery records.
 

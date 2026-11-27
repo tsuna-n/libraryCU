@@ -69,6 +69,10 @@ pub enum Command {
     Search(SearchArgs),
     /// Serve read-only knowledge tools over MCP stdio (optional)
     Mcp(McpArgs),
+    /// Browse, search and inspect local knowledge interactively (terminal required)
+    Tui(TuiArgs),
+    /// Print a shell completion script
+    Completions(super::commands::completions::CompletionArgs),
     /// View or modify LBC configuration
     Config {
         #[command(subcommand)]
@@ -228,6 +232,16 @@ pub struct InspectArgs {
     pub project: PathBuf,
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(
+    after_help = "Keys: Up/Down to select, / to search, Enter to inspect, Esc to return, l to list, q or Ctrl-C to quit.\nFor scripts use lbc search/list/inspect with --json."
+)]
+pub struct TuiArgs {
+    /// Project path containing optional knowledge documents
+    #[arg(long, default_value = ".")]
+    pub project: PathBuf,
 }
 
 #[derive(Debug, Args)]
