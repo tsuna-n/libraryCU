@@ -58,8 +58,11 @@ fn add_entry_impl(
     if input.body.len() as u64 > MAX_NOTE_BYTES {
         bail!("note is larger than 256 KB");
     }
-    if !matches!(input.kind, "note" | "concept" | "troubleshooting") {
-        bail!("kind must be note, concept, or troubleshooting");
+    if !super::document::is_valid_kind(input.kind) {
+        bail!(
+            "kind must be one of: {}",
+            super::document::VALID_KINDS.join(", ")
+        );
     }
     let (root, anchor) = if let Some(project) = input.project {
         crate::security::files::reject_symlinks(project)?;
@@ -139,6 +142,158 @@ fn add_entry_impl(
     )?;
     atomic_write_new(&target, encoded.as_bytes())?;
     Ok(document)
+}
+
+/// Safely add a reference or `supersedes` link to an existing writable note,
+/// preserving exact revisions and atomic file replacement guarantees.
+pub fn link_entry(
+    from_source_id: &str,
+    to_source_id: &str,
+    as_supersedes: bool,
+    project: &Path,
+) -> Result<KnowledgeDocument> {
+    if from_source_id == to_source_id {
+        bail!("a knowledge entry cannot link to itself");
+    }
+    if !super::loader::valid_reference(to_source_id, true) {
+        bail!("link target must be a valid source-qualified ID");
+    }
+    let project_root = crate::scanner::find_project_root(project)?;
+    let report = load_all_documents(&project_root)?;
+    let source_doc = resolve_entry(&report.documents, from_source_id)?.clone();
+    let _target_doc = resolve_entry(&report.documents, to_source_id)?;
+    if !source_doc.writable {
+        bail!(
+            "entry {} is read-only and cannot be linked directly",
+            source_doc.source_id
+        );
+    }
+    let target_path = PathBuf::from(&source_doc.path);
+    crate::security::files::reject_symlinks(&target_path)?;
+    let store_root = target_path
+        .parent()
+        .context("writable entry has no parent directory")?;
+    let _lock = crate::security::storage::lock_exclusive(&store_lock_path(store_root))?;
+    let original = crate::security::files::read_text(&target_path, MAX_NOTE_BYTES)?;
+
+    let mut metadata = source_doc.metadata.clone();
+    metadata.title = Some(source_doc.title.clone());
+    metadata.kind = Some(source_doc.kind.clone());
+    metadata.verification_status = Some(source_doc.verification_status.clone());
+    if as_supersedes {
+        metadata.supersedes = Some(to_source_id.to_owned());
+    } else if !metadata.references.iter().any(|r| r == to_source_id) {
+        metadata.references.push(to_source_id.to_owned());
+    }
+    metadata.updated_at_unix = Some(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs());
+
+    let encoded = encode_metadata(&metadata, &source_doc.body)?;
+    if encoded.len() as u64 > MAX_NOTE_BYTES {
+        bail!("updated note exceeds 256 KB; nothing was saved");
+    }
+    let updated = parse_document_for_source(
+        &format!("{}.md", metadata.id),
+        &encoded,
+        &source_doc.source,
+        &source_doc.path,
+        true,
+    )?;
+    ensure_text_unchanged(&target_path, Some(&original))?;
+    preserve_revision(
+        &metadata.id,
+        &original,
+        &project_root,
+        source_doc.source == "user",
+    )?;
+    crate::security::storage::atomic_replace(&target_path, encoded.as_bytes(), false)?;
+    Ok(updated)
+}
+
+/// Replace an existing writable entry's body and metadata atomically (used by
+/// `--update` ingestion and safe memory updates).
+pub fn upsert_project_entry(
+    id: &str,
+    title: &str,
+    kind: &str,
+    body: &str,
+    mut metadata: KnowledgeMetadata,
+    project: &Path,
+) -> Result<(KnowledgeDocument, bool)> {
+    if title.trim().is_empty() || body.trim().is_empty() {
+        bail!("title and body must not be empty");
+    }
+    if !super::document::is_valid_kind(kind) {
+        bail!(
+            "kind must be one of: {}",
+            super::document::VALID_KINDS.join(", ")
+        );
+    }
+    validate_id(id)?;
+    crate::security::files::reject_symlinks(project)?;
+    let project = project
+        .canonicalize()
+        .with_context(|| format!("project path does not exist: {}", project.display()))?;
+    let root = project.join(".lbc/knowledge");
+    crate::security::files::reject_symlinks(&root)?;
+    crate::security::permissions::validate_directory(&root)?;
+    crate::security::git::ensure_gitignore(&project)?;
+    fs::create_dir_all(&root).with_context(|| format!("failed to create {}", root.display()))?;
+    ensure_store_is_safe(&root, &project)?;
+    let _lock = crate::security::storage::lock_exclusive(&store_lock_path(&root))?;
+
+    let target = root.join(format!("{id}.md"));
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    metadata.id = id.to_owned();
+    metadata.title = Some(title.to_owned());
+    metadata.kind = Some(kind.to_owned());
+    metadata.updated_at_unix = Some(now);
+
+    let existed = target.exists();
+    if existed {
+        crate::security::files::reject_symlinks(&target)?;
+        let original = crate::security::files::read_text(&target, MAX_NOTE_BYTES)?;
+        if let Ok(prev) = parse_document_for_source(
+            &format!("{id}.md"),
+            &original,
+            "project",
+            &target.display().to_string(),
+            true,
+        ) && metadata.created_at_unix.is_none()
+        {
+            metadata.created_at_unix = prev.metadata.created_at_unix.or(Some(now));
+        }
+        let encoded = encode_metadata(&metadata, body)?;
+        if encoded.len() as u64 > MAX_NOTE_BYTES {
+            bail!("note including metadata is larger than 256 KB; nothing was saved");
+        }
+        let document = parse_document_for_source(
+            &format!("{id}.md"),
+            &encoded,
+            "project",
+            &target.display().to_string(),
+            true,
+        )?;
+        preserve_revision(id, &original, &project, false)?;
+        crate::security::storage::atomic_replace(&target, encoded.as_bytes(), false)?;
+        Ok((document, true))
+    } else {
+        if metadata.created_at_unix.is_none() {
+            metadata.created_at_unix = Some(now);
+        }
+        let encoded = encode_metadata(&metadata, body)?;
+        if encoded.len() as u64 > MAX_NOTE_BYTES {
+            bail!("note including metadata is larger than 256 KB; nothing was saved");
+        }
+        let document = parse_document_for_source(
+            &format!("{id}.md"),
+            &encoded,
+            "project",
+            &target.display().to_string(),
+            true,
+        )?;
+        atomic_write_new(&target, encoded.as_bytes())?;
+        Ok((document, false))
+    }
 }
 
 pub fn inspect_entry(reference: &str, project: &Path) -> Result<KnowledgeDocument> {

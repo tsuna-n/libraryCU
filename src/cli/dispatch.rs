@@ -9,7 +9,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
     crate::output::configure(cli.quiet, cli.no_color);
     match cli.command {
         Command::Setup(args) => commands::setup::run(args),
-        Command::Add(args) => commands::entries::add(args),
+        Command::Add(args) => commands::entries::add(*args),
         Command::Learn(args) => commands::learn::run(*args),
         Command::Export(args) => commands::transfer::export(args),
         Command::Import(args) => commands::transfer::import(args),
@@ -31,6 +31,9 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         Command::Rollback(args) => commands::fix::rollback(args),
         Command::Search(args) => commands::search::run(args),
         Command::Context(args) => commands::context::run(args),
+        Command::Graph(args) => commands::graph::run(args),
+        Command::Ingest(args) => commands::ingest::run(args),
+        Command::Eval(args) => commands::eval::run(args),
         Command::Mcp(args) => crate::mcp::run(args),
         Command::Tui(args) => commands::tui::run(args, cli.no_color),
         Command::Completions(args) => commands::completions::run(args),

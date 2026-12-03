@@ -43,7 +43,25 @@ Options:
 - `--min-score FLOAT`: optional minimum RRF score floor.
 - `--no-merge` / `--no-dedup`: disable adjacent-chunk merging or near-duplicate chunk suppression.
 - `--trace`: emit the full RAG pipeline trace (cache state, per-signal scores, and why each candidate was `SELECTED`, `MERGED_INTO`, `DEDUP`, `DROPPED(doc_cap|budget|min_score)`, or `ABSTAINED`). In `markdown`/`xml` modes the trace goes to stderr so stdout stays pipe-clean; in `json` mode it is embedded under `"trace"`.
+- `--expand-graph`: include 1-hop explicit graph neighbors (`references`, `supersedes`, `overrides`, and backlinks) of the top seed matches within budget.
+- `--include-pinned`: prepend pinned project memories (`pinned: true`) to the context pack.
+- `--collection NAME` / `--kind KIND` / `--include-expired`: filter active retrieval by collection namespace, structured memory kind (`note`, `concept`, `troubleshooting`, `decision`, `fact`, `preference`, `pattern`, `incident`, `architecture`), or TTL expiry.
 - `--no-cache`, `--project PATH`, `--project-only`: control cache persistence and retrieval scope.
+
+`lbc graph [SOURCE_ID] [--hops 1..=3] [--inferred] [--link-to TARGET | --supersedes TARGET] [--project PATH] [--project-only] [--json]`
+inspects the bidirectional knowledge graph (outgoing links, incoming backlinks,
+multi-hop reachability, hub summary, orphan/broken links) or safely adds a
+`references` / `supersedes` link on a writable note with revision preservation.
+
+`lbc ingest SOURCE [--collection NAME] [--kind KIND] [--tier working|project|long-term] [--update] [--dry-run] [--max-items N] [--project PATH] [--json]`
+ingests local Markdown files, documentation/ADR trees, or JSON/JSONL datasets into
+canonical `.lbc/knowledge/` Markdown with secret redaction, deterministic IDs, and
+protection that never overwrites hand-authored notes.
+
+`lbc eval DATASET [--max-tokens N] [--expand-graph] [--include-pinned] [--collection NAME] [--min-mrr FLOAT] [--project PATH] [--project-only] [--json]`
+runs a local JSON/JSONL RAG evaluation dataset offline and reports Top-1 hit rate,
+Recall, Precision, MRR, No-Match accuracy, average token usage, and p50/p95 latency.
+Pass `--min-mrr` to use `lbc eval` as a CI regression gate.
 
 `lbc index [--stats] [--rebuild] [--no-cache] [--project PATH] [--json]` validates
 documents and syncs the rebuildable incremental chunk cache under

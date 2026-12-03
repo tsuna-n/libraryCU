@@ -5,7 +5,12 @@ use std::{
     process::{Command, Stdio},
 };
 
-fn session(root: &Path, messages: &[Value], project_only: bool) -> Vec<Value> {
+fn session_with_flags(
+    root: &Path,
+    messages: &[Value],
+    project_only: bool,
+    allow_write: bool,
+) -> Vec<Value> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_lbc"));
     command
         .args(["mcp", "--project"])
@@ -19,6 +24,9 @@ fn session(root: &Path, messages: &[Value], project_only: bool) -> Vec<Value> {
         .stderr(Stdio::piped());
     if project_only {
         command.arg("--project-only");
+    }
+    if allow_write {
+        command.arg("--allow-write");
     }
     let mut child = command.spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
@@ -37,6 +45,10 @@ fn session(root: &Path, messages: &[Value], project_only: bool) -> Vec<Value> {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+fn session(root: &Path, messages: &[Value], project_only: bool) -> Vec<Value> {
+    session_with_flags(root, messages, project_only, false)
 }
 
 fn initialize() -> Value {
@@ -87,7 +99,14 @@ fn stdio_exposes_only_read_only_tools_and_reuses_local_retrieval() {
     let names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        ["search_knowledge", "inspect_knowledge", "explain_error"]
+        [
+            "search_knowledge",
+            "inspect_knowledge",
+            "explain_error",
+            "get_context",
+            "list_memories",
+            "traverse_graph"
+        ]
     );
     assert!(
         tools
@@ -374,4 +393,151 @@ fn symlinked_knowledge_and_project_roots_are_refused() {
         .unwrap();
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn mcp_rag_context_graph_resources_and_opt_in_allow_write_enforce_boundaries() {
+    let root = fixture();
+
+    // 1. Default read-only mode rejects write tools cleanly while serving RAG context + resources.
+    let ro = session(
+        root.path(),
+        &[
+            initialize(),
+            ready(),
+            call(
+                2,
+                "get_context",
+                json!({"query": "widget", "format": "xml", "trace": true}),
+            ),
+            call(3, "list_memories", json!({"limit": 10})),
+            call(4, "traverse_graph", json!({})),
+            json!({"jsonrpc":"2.0","id":5,"method":"resources/list"}),
+            json!({"jsonrpc":"2.0","id":6,"method":"resources/read","params":{"uri":"lbc://knowledge/project:local-note"}}),
+            call(
+                7,
+                "remember_memory",
+                json!({"title": "Blocked", "body": "Should fail in read-only mode"}),
+            ),
+        ],
+        true,
+    );
+    assert_eq!(ro[1]["result"]["isError"], false);
+    assert_eq!(ro[1]["result"]["structuredContent"]["status"], "ok");
+    assert!(
+        ro[1]["result"]["structuredContent"]["formatted_context"]
+            .as_str()
+            .unwrap()
+            .contains("<lbc_context")
+    );
+    assert!(!root.path().join("project/.lbc/cache").exists());
+    assert_eq!(ro[2]["result"]["structuredContent"]["total_in_scope"], 1);
+    assert_eq!(ro[3]["result"]["structuredContent"]["stats"]["nodes"], 1);
+    assert!(
+        ro[4]["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["uri"] == "lbc://project/context/pinned")
+    );
+    assert!(
+        ro[5]["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Widget build")
+    );
+    assert!(
+        !ro[5]["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("fixture-private-secret")
+    );
+    assert_eq!(ro[6]["error"]["code"], -32602);
+
+    // 2. Opt-in --allow-write enables safe remember/update/link inside the fixed project only.
+    let rw = session_with_flags(
+        root.path(),
+        &[
+            initialize(),
+            ready(),
+            call(
+                2,
+                "remember_memory",
+                json!({
+                    "id": "adr-pool",
+                    "title": "Use PgBouncer Transaction Pooling",
+                    "body": "Keep prepared statements disabled; password=agent-secret-leak",
+                    "kind": "decision",
+                    "collection": "adr",
+                    "memory_tier": "project",
+                    "pinned": true
+                }),
+            ),
+            call(
+                3,
+                "link_memories",
+                json!({
+                    "from_source_id": "project:adr-pool",
+                    "to_source_id": "project:local-note",
+                    "relation": "references"
+                }),
+            ),
+            call(
+                4,
+                "update_memory",
+                json!({
+                    "source_id": "project:adr-pool",
+                    "body": "Updated pooling policy without secrets."
+                }),
+            ),
+            // Refuses updating non-project memories even with --allow-write
+            call(
+                5,
+                "update_memory",
+                json!({
+                    "source_id": "builtin:rust-e0308",
+                    "body": "Attempted tampering"
+                }),
+            ),
+            call(
+                6,
+                "get_context",
+                json!({"query": "pooling", "include_pinned": true, "expand_graph": true}),
+            ),
+            json!({"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"lbc://project/context/pinned"}}),
+        ],
+        true,
+        true,
+    );
+    assert_eq!(rw[1]["result"]["isError"], false, "{}", rw[1]);
+    assert_eq!(
+        rw[1]["result"]["structuredContent"]["source_id"],
+        "project:adr-pool"
+    );
+    assert_eq!(rw[2]["result"]["isError"], false, "{}", rw[2]);
+    assert_eq!(rw[3]["result"]["isError"], false, "{}", rw[3]);
+    assert_eq!(rw[4]["result"]["isError"], true);
+    let ctx_chunks = rw[5]["result"]["structuredContent"]["chunks"]
+        .as_array()
+        .unwrap();
+    assert!(
+        ctx_chunks
+            .iter()
+            .any(|c| c["source_id"] == "project:adr-pool")
+    );
+    assert!(
+        ctx_chunks
+            .iter()
+            .any(|c| c["source_id"] == "project:local-note")
+    );
+    assert!(
+        rw[6]["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("PgBouncer")
+    );
+    // Secret was redacted before writing to disk
+    let saved_file =
+        std::fs::read_to_string(root.path().join("project/.lbc/knowledge/adr-pool.md")).unwrap();
+    assert!(!saved_file.contains("agent-secret-leak"));
 }

@@ -44,6 +44,11 @@ pub fn run(args: ContextArgs) -> Result<()> {
                 include_trace: args.trace,
             },
             embedder: None,
+            expand_graph: args.expand_graph,
+            include_pinned: args.include_pinned,
+            collection: args.collection.as_deref(),
+            kind: args.kind.as_deref(),
+            include_expired: args.include_expired,
         },
     )?;
 

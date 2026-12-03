@@ -163,6 +163,39 @@ pub fn validate_report(report: &LoadReport, now_unix: u64, max_age_days: u64) ->
                 }
             }
         }
+        if let Some(target) = document.metadata.supersedes.as_deref() {
+            if !loader::valid_reference(target, true) {
+                warn(
+                    document,
+                    "invalid_supersedes",
+                    format!(
+                        "invalid supersedes target {target:?}; use a valid source-qualified ID"
+                    ),
+                );
+            } else if target == document.source_id {
+                warn(
+                    document,
+                    "supersedes_self",
+                    "a memory cannot supersede itself".to_owned(),
+                );
+            } else if !qualified.contains_key(target) {
+                warn(
+                    document,
+                    "missing_supersedes",
+                    format!("supersedes target {target:?} does not exist"),
+                );
+            }
+        }
+        if let Some(expires_at) = document.metadata.expires_at_unix
+            && expires_at < now_unix
+        {
+            warn(
+                document,
+                "expired_memory",
+                "memory has passed its expires_at_unix timestamp; review, refresh, or supersede it"
+                    .to_owned(),
+            );
+        }
         let created = document.metadata.created_at_unix;
         let updated = document.metadata.updated_at_unix;
         if created.is_none() || updated.is_none() {

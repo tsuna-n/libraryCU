@@ -1,5 +1,31 @@
 use serde::{Deserialize, Serialize};
 
+pub const VALID_KINDS: &[&str] = &[
+    "note",
+    "concept",
+    "troubleshooting",
+    "decision",
+    "fact",
+    "preference",
+    "pattern",
+    "incident",
+    "architecture",
+];
+
+pub const VALID_MEMORY_TIERS: &[&str] = &["working", "project", "long-term"];
+
+pub fn is_valid_kind(kind: &str) -> bool {
+    VALID_KINDS.contains(&kind)
+}
+
+pub fn is_valid_memory_tier(tier: &str) -> bool {
+    VALID_MEMORY_TIERS.contains(&tier)
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(default)]
 pub struct KnowledgeMetadata {
@@ -23,6 +49,27 @@ pub struct KnowledgeMetadata {
     pub keywords: Vec<String>,
     /// `unverified`, `user-reported`, or `recorded-check`.
     pub verification_status: Option<String>,
+    /// Optional memory tier: `working`, `project`, or `long-term`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_tier: Option<String>,
+    /// Optional collection/namespace (e.g. `adr`, `docs`, `runbooks`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collection: Option<String>,
+    /// Pinned memories can be surfaced directly as core project context.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pinned: bool,
+    /// Optional author/agent confidence score (0..=100).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<u8>,
+    /// Optional expiry timestamp in UTC Unix seconds; expired entries remain on disk.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix: Option<u64>,
+    /// Source-qualified ID superseded in timeline by this memory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<String>,
+    /// Audit provenance (e.g. `cli`, `mcp:agent`, `ingest:docs/arch.md`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_origin: Option<String>,
     /// UTC timestamps in seconds since the Unix epoch; absent in older notes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at_unix: Option<u64>,

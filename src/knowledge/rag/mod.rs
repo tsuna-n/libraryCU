@@ -15,6 +15,7 @@ use std::{
     cmp::Ordering,
     collections::{HashMap, HashSet},
     path::Path,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Result, bail};
@@ -22,7 +23,9 @@ use anyhow::{Result, bail};
 use crate::{
     answer,
     knowledge::{
-        KnowledgeDocument, KnowledgeIndex, SearchResult, loader,
+        KnowledgeDocument, KnowledgeIndex, SearchResult,
+        graph::{EdgeKind, KnowledgeGraph},
+        loader,
         retrieval::{RetrievalScope, search_index, validate_query},
     },
     scanner,
@@ -54,6 +57,11 @@ const WEIGHT_VECTOR: f32 = 1.2;
 const MIN_BM25F_ABSTENTION: f32 = 1.5;
 const MIN_VECTOR_ABSTENTION: f32 = 0.72;
 const BILINGUAL_MATCH_BONUS: f32 = 0.005;
+const SUPERSEDED_DECAY_FACTOR: f32 = 0.65;
+const PINNED_PRIORITY_SCORE: f32 = 0.12;
+const GRAPH_EXPANSION_SCORE: f32 = 0.028;
+const MAX_GRAPH_SEEDS: usize = 3;
+const MAX_GRAPH_NEIGHBORS: usize = 4;
 
 pub struct ContextRequest<'a> {
     pub query: &'a str,
@@ -62,6 +70,11 @@ pub struct ContextRequest<'a> {
     pub cache: CacheOptions,
     pub pack: PackOptions,
     pub embedder: Option<&'a dyn EmbeddingProvider>,
+    pub expand_graph: bool,
+    pub include_pinned: bool,
+    pub collection: Option<&'a str>,
+    pub kind: Option<&'a str>,
+    pub include_expired: bool,
 }
 
 pub fn build_context(project: &Path, request: ContextRequest<'_>) -> Result<ContextPack> {
@@ -70,10 +83,43 @@ pub fn build_context(project: &Path, request: ContextRequest<'_>) -> Result<Cont
 
     let project_info = scanner::detect_project(project)?;
     let loaded = loader::load_all_documents_with_scope(&project_info.root, request.scope)?;
-    let effective_docs: Vec<KnowledgeDocument> = loaded
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let all_effective: Vec<KnowledgeDocument> = loaded
         .documents
         .into_iter()
         .filter(|doc| doc.effective)
+        .collect();
+    let graph = KnowledgeGraph::build(&all_effective);
+
+    let effective_docs: Vec<KnowledgeDocument> = all_effective
+        .into_iter()
+        .filter(|doc| {
+            if !request.include_expired
+                && let Some(expires) = doc.metadata.expires_at_unix
+                && expires < now_unix
+            {
+                return false;
+            }
+            if let Some(collection) = request.collection
+                && !doc
+                    .metadata
+                    .collection
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(collection))
+            {
+                return false;
+            }
+            if let Some(kind) = request.kind
+                && !doc.kind.eq_ignore_ascii_case(kind)
+            {
+                return false;
+            }
+            true
+        })
         .collect();
 
     let synced = sync_chunks(
@@ -110,7 +156,7 @@ pub fn build_context(project: &Path, request: ContextRequest<'_>) -> Result<Cont
         .map(|doc| (doc.source_id.as_str(), doc))
         .collect();
 
-    let scored = score_and_fuse_chunks(
+    let mut scored = score_and_fuse_chunks(
         &synced.chunks,
         &docs_by_source,
         &anchor_results,
@@ -118,7 +164,16 @@ pub fn build_context(project: &Path, request: ContextRequest<'_>) -> Result<Cont
         query_language,
         redacted_query.as_ref(),
         request.embedder,
+        &graph,
     )?;
+
+    if request.expand_graph {
+        append_graph_neighbors(&mut scored, &synced.chunks, &docs_by_source, &graph);
+    }
+
+    if request.include_pinned {
+        prepend_pinned_chunks(&mut scored, &synced.chunks, &docs_by_source);
+    }
 
     let trace_ctx = packer::TraceContext {
         query_normalized: analysis.normalized,
@@ -160,6 +215,11 @@ pub fn trace_search(
                 ..PackOptions::default()
             },
             embedder: None,
+            expand_graph: false,
+            include_pinned: false,
+            collection: None,
+            kind: None,
+            include_expired: false,
         },
     )?;
     Ok(pack
@@ -196,6 +256,7 @@ struct AnchorSignal<'a> {
     ranking_reasons: &'a [String],
 }
 
+#[allow(clippy::too_many_arguments)]
 fn score_and_fuse_chunks(
     chunks: &[Chunk],
     docs_by_source: &HashMap<&str, &KnowledgeDocument>,
@@ -204,6 +265,7 @@ fn score_and_fuse_chunks(
     query_language: &str,
     redacted_query: &str,
     embedder: Option<&dyn EmbeddingProvider>,
+    graph: &KnowledgeGraph,
 ) -> Result<Vec<packer::ScoredChunk>> {
     if chunks.is_empty() {
         return Ok(Vec::new());
@@ -335,6 +397,10 @@ fn score_and_fuse_chunks(
         if chunk.language_hint.as_deref() == Some(query_language) {
             rrf += BILINGUAL_MATCH_BONUS;
         }
+        let superseded_by = graph.superseded_by(&chunk.source_id);
+        if !superseded_by.is_empty() {
+            rrf *= SUPERSEDED_DECAY_FACTOR;
+        }
 
         let passed_bm25 =
             lex.bm25f >= MIN_BM25F_ABSTENTION && lex.matched_content_terms >= required_terms;
@@ -362,6 +428,9 @@ fn score_and_fuse_chunks(
         }
         if vec_score.is_some_and(|v| v > 0.0) {
             reasons.push("local vector similarity".to_owned());
+        }
+        if !superseded_by.is_empty() {
+            reasons.push(format!("superseded by {}", superseded_by.join(", ")));
         }
 
         let source_priority = source_priority_rank(&doc.source);
@@ -401,6 +470,119 @@ fn score_and_fuse_chunks(
     });
 
     Ok(ranked.into_iter().map(|entry| entry.5).collect())
+}
+
+fn append_graph_neighbors(
+    scored: &mut Vec<packer::ScoredChunk>,
+    chunks: &[Chunk],
+    docs_by_source: &HashMap<&str, &KnowledgeDocument>,
+    graph: &KnowledgeGraph,
+) {
+    let mut seeds: Vec<String> = Vec::new();
+    let mut existing_chunks: HashSet<String> = HashSet::new();
+    for entry in scored.iter() {
+        existing_chunks.insert(entry.chunk.chunk_id.clone());
+        if entry.passed_abstention
+            && seeds.len() < MAX_GRAPH_SEEDS
+            && !seeds.iter().any(|s| s == &entry.chunk.source_id)
+        {
+            seeds.push(entry.chunk.source_id.clone());
+        }
+    }
+    if seeds.is_empty() {
+        return;
+    }
+    let seed_refs: Vec<&str> = seeds.iter().map(String::as_str).collect();
+    let neighbors = graph.expand_seeds(&seed_refs, MAX_GRAPH_NEIGHBORS);
+    for (neighbor_id, via_seed, edge_kind) in neighbors {
+        let Some(doc) = docs_by_source.get(neighbor_id.as_str()).copied() else {
+            continue;
+        };
+        let Some(first_chunk) = chunks.iter().find(|c| c.source_id == neighbor_id) else {
+            continue;
+        };
+        if !existing_chunks.insert(first_chunk.chunk_id.clone()) {
+            continue;
+        }
+        let edge_label = match edge_kind {
+            EdgeKind::References => "reference",
+            EdgeKind::Overrides => "override",
+            EdgeKind::Supersedes => "supersedes",
+            EdgeKind::RelatedTag => "related",
+        };
+        scored.push(packer::ScoredChunk {
+            chunk: first_chunk.clone(),
+            source: doc.source.clone(),
+            title: doc.title.clone(),
+            verification_status: doc.verification_status.clone(),
+            signals: SignalBreakdown {
+                anchor_score: 0,
+                bm25f_score: 0.0,
+                subword_score: 0.0,
+                vector_score: None,
+                rrf_score: GRAPH_EXPANSION_SCORE,
+            },
+            ranking_reasons: vec![format!("graph {edge_label} neighbor of {via_seed}")],
+            passed_abstention: true,
+        });
+    }
+}
+
+fn prepend_pinned_chunks(
+    scored: &mut Vec<packer::ScoredChunk>,
+    chunks: &[Chunk],
+    docs_by_source: &HashMap<&str, &KnowledgeDocument>,
+) {
+    let mut existing_chunks: HashSet<String> =
+        scored.iter().map(|s| s.chunk.chunk_id.clone()).collect();
+    let mut pinned_entries = Vec::new();
+    for chunk in chunks {
+        let Some(doc) = docs_by_source.get(chunk.source_id.as_str()).copied() else {
+            continue;
+        };
+        if !doc.metadata.pinned || chunk.chunk_index != 0 {
+            continue;
+        }
+        if existing_chunks.contains(&chunk.chunk_id) {
+            if let Some(entry) = scored
+                .iter_mut()
+                .find(|s| s.chunk.chunk_id == chunk.chunk_id)
+            {
+                entry.passed_abstention = true;
+                entry.signals.rrf_score = entry.signals.rrf_score.max(PINNED_PRIORITY_SCORE);
+                if !entry
+                    .ranking_reasons
+                    .iter()
+                    .any(|r| r == "pinned project memory")
+                {
+                    entry
+                        .ranking_reasons
+                        .insert(0, "pinned project memory".to_owned());
+                }
+            }
+            continue;
+        }
+        existing_chunks.insert(chunk.chunk_id.clone());
+        pinned_entries.push(packer::ScoredChunk {
+            chunk: chunk.clone(),
+            source: doc.source.clone(),
+            title: doc.title.clone(),
+            verification_status: doc.verification_status.clone(),
+            signals: SignalBreakdown {
+                anchor_score: 0,
+                bm25f_score: 0.0,
+                subword_score: 0.0,
+                vector_score: None,
+                rrf_score: PINNED_PRIORITY_SCORE,
+            },
+            ranking_reasons: vec!["pinned project memory".to_owned()],
+            passed_abstention: true,
+        });
+    }
+    if !pinned_entries.is_empty() {
+        pinned_entries.extend(std::mem::take(scored));
+        *scored = pinned_entries;
+    }
 }
 
 fn build_rank_map(
@@ -513,6 +695,11 @@ mod tests {
                     ..PackOptions::default()
                 },
                 embedder: None,
+                expand_graph: false,
+                include_pinned: false,
+                collection: None,
+                kind: None,
+                include_expired: false,
             },
         )
         .unwrap();
@@ -537,6 +724,11 @@ mod tests {
                     ..PackOptions::default()
                 },
                 embedder: None,
+                expand_graph: false,
+                include_pinned: false,
+                collection: None,
+                kind: None,
+                include_expired: false,
             },
         )
         .unwrap();
@@ -575,6 +767,11 @@ mod tests {
                     ..PackOptions::default()
                 },
                 embedder: Some(&embedder),
+                expand_graph: false,
+                include_pinned: false,
+                collection: None,
+                kind: None,
+                include_expired: false,
             },
         )
         .unwrap();
@@ -614,6 +811,11 @@ mod tests {
                     ..PackOptions::default()
                 },
                 embedder: None,
+                expand_graph: false,
+                include_pinned: false,
+                collection: None,
+                kind: None,
+                include_expired: false,
             },
         )
         .unwrap();

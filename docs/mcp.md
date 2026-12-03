@@ -1,9 +1,11 @@
-# Read-only MCP server
+# Local MCP server
 
-Run an optional local stdio server for a coding agent:
+Run a local stdio MCP server for coding agents (read-only by default; opt-in `--allow-write` unlocks safe project-scoped memory writes):
 
 ```bash
 lbc mcp --project /absolute/path/to/project --project-only
+# Opt-in safe memory writes confined to <project>/.lbc/knowledge/:
+lbc mcp --project /absolute/path/to/project --project-only --allow-write
 ```
 
 Use a build from this checkout (`cargo install --path . --locked`). The agent
@@ -19,11 +21,30 @@ and explicit path for each project; restart it when changing projects.
 
 ## Tools
 
+### Read-only tools (always available)
+
 | Tool | Arguments | Result |
 | --- | --- | --- |
 | `search_knowledge` | `query`, optional `limit` (1–20, default 5) | Ranked excerpts, source IDs, match reasons, historical verification status |
 | `inspect_knowledge` | `source_id`, such as `project:deployment` | Full effective Markdown document and metadata |
 | `explain_error` | `text` containing the error log or selection | Offline diagnostic report, retrieved guidance, bounded local evidence |
+| `get_context` | `query`, optional `max_tokens` (64–32000), `format` (`markdown`/`xml`/`json`), `expand_graph`, `include_pinned`, `collection`, `kind`, `trace` | Token-budgeted RAG context pack with citations, deduplication, adjacent merge, and optional trace |
+| `list_memories` | optional `kind`, `collection`, `pinned_only`, `limit` (1–100) | Structured memory summaries in the active scope |
+| `traverse_graph` | optional `source_id`, `hops` (1–3), `include_inferred` | Bidirectional backlinks/outgoing links and multi-hop neighborhood, or whole-graph stats when `source_id` is omitted |
+
+### Opt-in safe write tools (only when launched with `--allow-write`)
+
+| Tool | Arguments | Result |
+| --- | --- | --- |
+| `remember_memory` | `title`, `body`, optional `kind`, `id`, `collection`, `memory_tier`, `pinned`, `tags`, `references`, `supersedes`, `expires_in_days`, `language`, `tool`, `framework`, `error_code` | Creates a redacted, atomic Markdown memory inside `<project>/.lbc/knowledge/` (`source_origin: mcp:agent`) |
+| `update_memory` | `source_id` (`project:` only), `body` | Updates a writable project memory in place while preserving its exact previous revision |
+| `link_memories` | `from_source_id` (`project:` only), `to_source_id`, `relation` (`references` or `supersedes`) | Adds a validated graph link with revision preservation |
+
+## Resources (`resources/list`, `resources/read`)
+
+- `lbc://project/context/pinned` (`text/markdown`) — all pinned memories in the active scope
+- `lbc://project/graph/summary` (`application/json`) — knowledge graph node/edge/hub summary
+- `lbc://knowledge/<source_id>` (`text/markdown`) — redacted Markdown content for an effective entry in scope
 
 Search uses the same retrieval core as `lbc search`, `ask`, and `explain`, with
 [project context ranking](project-memory.md). Inspect accepts a source-qualified

@@ -119,6 +119,21 @@ pub fn document_content_hash(doc: &KnowledgeDocument) -> String {
     if let Some(title_th) = doc.metadata.title_th.as_deref() {
         push_field("title_th", title_th);
     }
+    if let Some(tier) = doc.metadata.memory_tier.as_deref() {
+        push_field("memory_tier", tier);
+    }
+    if let Some(collection) = doc.metadata.collection.as_deref() {
+        push_field("collection", collection);
+    }
+    if doc.metadata.pinned {
+        push_field("pinned", "true");
+    }
+    if let Some(supersedes) = doc.metadata.supersedes.as_deref() {
+        push_field("supersedes", supersedes);
+    }
+    if let Some(expires) = doc.metadata.expires_at_unix {
+        push_field("expires_at_unix", &expires.to_string());
+    }
     for tag in &doc.metadata.tags {
         push_field("tag", tag);
     }

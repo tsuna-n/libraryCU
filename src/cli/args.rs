@@ -26,7 +26,7 @@ pub enum Command {
     /// Initialize local knowledge stores and configuration
     Setup(SetupArgs),
     /// Add a Markdown entry to your knowledge library
-    Add(AddArgs),
+    Add(Box<AddArgs>),
     /// Capture a solved problem as portable local Markdown
     Learn(Box<LearnArgs>),
     /// Create or restore a local knowledge backup
@@ -69,7 +69,13 @@ pub enum Command {
     Search(SearchArgs),
     /// Pack token-budgeted RAG context with citations and optional pipeline trace
     Context(ContextArgs),
-    /// Serve read-only knowledge tools over MCP stdio (optional)
+    /// Inspect or link the local knowledge memory graph (backlinks, hops, hubs)
+    Graph(GraphArgs),
+    /// Ingest local Markdown trees, ADRs, or JSON/JSONL datasets into a collection
+    Ingest(IngestArgs),
+    /// Run a local offline RAG evaluation dataset (Top-1, Recall, MRR, Abstention, Latency)
+    Eval(EvalArgs),
+    /// Serve knowledge & RAG tools over MCP stdio (read-only by default)
     Mcp(McpArgs),
     /// Browse, search and inspect local knowledge interactively (terminal required)
     Tui(TuiArgs),
@@ -158,7 +164,21 @@ pub struct AddArgs {
     pub id: Option<String>,
     #[arg(long)]
     pub title: String,
-    #[arg(long, default_value = "note", value_parser = ["note", "concept", "troubleshooting"])]
+    #[arg(
+        long,
+        default_value = "note",
+        value_parser = [
+            "note",
+            "concept",
+            "troubleshooting",
+            "decision",
+            "fact",
+            "preference",
+            "pattern",
+            "incident",
+            "architecture"
+        ]
+    )]
     pub kind: String,
     #[arg(
         long,
@@ -169,6 +189,33 @@ pub struct AddArgs {
     pub file: Option<PathBuf>,
     #[arg(long, conflicts_with = "file")]
     pub stdin: bool,
+    /// Optional memory tier: working, project, or long-term
+    #[arg(long, value_parser = ["working", "project", "long-term"])]
+    pub tier: Option<String>,
+    /// Optional collection/namespace (e.g. adr, docs, runbooks)
+    #[arg(long)]
+    pub collection: Option<String>,
+    /// Mark this memory as pinned project context
+    #[arg(long)]
+    pub pinned: bool,
+    /// Source-qualified ID superseded by this memory
+    #[arg(long)]
+    pub supersedes: Option<String>,
+    /// Mark this memory as expiring after N days (never auto-deleted)
+    #[arg(long)]
+    pub expires_in_days: Option<u64>,
+    #[arg(long = "tag")]
+    pub tags: Vec<String>,
+    #[arg(long = "reference")]
+    pub references: Vec<String>,
+    #[arg(long)]
+    pub language: Option<String>,
+    #[arg(long)]
+    pub tool: Option<String>,
+    #[arg(long)]
+    pub framework: Option<String>,
+    #[arg(long)]
+    pub error_code: Option<String>,
     /// Store in PATH/.lbc/knowledge instead of the user notes store
     #[arg(long)]
     pub project: Option<PathBuf>,
@@ -221,6 +268,18 @@ pub struct ListArgs {
     /// Maximum entries to return (default: all)
     #[arg(long)]
     pub limit: Option<std::num::NonZeroUsize>,
+    /// Filter by memory kind (e.g. decision, fact, troubleshooting)
+    #[arg(long)]
+    pub kind: Option<String>,
+    /// Filter by collection/namespace
+    #[arg(long)]
+    pub collection: Option<String>,
+    /// Show only pinned memories
+    #[arg(long)]
+    pub pinned: bool,
+    /// List only this project's knowledge, excluding shared stores
+    #[arg(long)]
+    pub project_only: bool,
     #[arg(long, default_value = ".")]
     pub project: PathBuf,
     #[arg(long)]
@@ -441,12 +500,130 @@ pub struct ContextArgs {
     /// Bypass persistent incremental cache read/write
     #[arg(long)]
     pub no_cache: bool,
+    /// Expand top seed memories with 1-hop explicit graph neighbors
+    #[arg(long)]
+    pub expand_graph: bool,
+    /// Include pinned project memories at the top of the context pack
+    #[arg(long)]
+    pub include_pinned: bool,
+    /// Filter retrieval to a single collection/namespace
+    #[arg(long)]
+    pub collection: Option<String>,
+    /// Filter retrieval to a specific memory kind
+    #[arg(long)]
+    pub kind: Option<String>,
+    /// Include expired memories (`expires_at_unix < now`)
+    #[arg(long)]
+    pub include_expired: bool,
     /// Project path containing optional knowledge documents
     #[arg(long, default_value = ".")]
     pub project: PathBuf,
     /// Retrieve only this project's knowledge, excluding shared stores
     #[arg(long)]
     pub project_only: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct GraphArgs {
+    /// Optional source-qualified ID to inspect; omit for full graph summary
+    pub source_id: Option<String>,
+    /// Maximum graph traversal hops (1..=3, default: 1)
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=3))]
+    pub hops: u8,
+    /// Include inferred edges (shared error_code or >= 2 shared tags)
+    #[arg(long)]
+    pub inferred: bool,
+    /// Add a reference link from SOURCE_ID to TARGET_SOURCE_ID
+    #[arg(long, value_name = "TARGET_SOURCE_ID", conflicts_with = "supersedes")]
+    pub link_to: Option<String>,
+    /// Mark SOURCE_ID as superseding TARGET_SOURCE_ID
+    #[arg(long, value_name = "TARGET_SOURCE_ID", conflicts_with = "link_to")]
+    pub supersedes: Option<String>,
+    /// Project path containing optional knowledge documents
+    #[arg(long, default_value = ".")]
+    pub project: PathBuf,
+    /// Restrict graph to this project's knowledge only
+    #[arg(long)]
+    pub project_only: bool,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct IngestArgs {
+    /// Local Markdown file, directory tree, or JSON/JSONL dataset to ingest
+    #[arg(value_name = "SOURCE")]
+    pub source: PathBuf,
+    /// Collection/namespace label for ingested entries (default: "ingested")
+    #[arg(long, default_value = "ingested")]
+    pub collection: String,
+    /// Default memory kind for ingested entries
+    #[arg(
+        long,
+        default_value = "note",
+        value_parser = [
+            "note",
+            "concept",
+            "troubleshooting",
+            "decision",
+            "fact",
+            "preference",
+            "pattern",
+            "incident",
+            "architecture"
+        ]
+    )]
+    pub kind: String,
+    /// Optional memory tier: working, project, or long-term
+    #[arg(long, value_parser = ["working", "project", "long-term"])]
+    pub tier: Option<String>,
+    /// Update previously ingested entries when source content changed (never overwrites manual notes)
+    #[arg(long)]
+    pub update: bool,
+    /// Preview ingestion plan without writing any files
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Maximum source files or records to process (1..=1000, default: 250)
+    #[arg(long, default_value_t = 250, value_parser = clap::value_parser!(u16).range(1..=1000))]
+    pub max_items: u16,
+    /// Project directory whose .lbc/knowledge store receives ingested notes
+    #[arg(long, default_value = ".")]
+    pub project: PathBuf,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct EvalArgs {
+    /// JSON array or JSONL evaluation dataset file
+    #[arg(value_name = "DATASET")]
+    pub dataset: PathBuf,
+    /// Token budget ceiling per query (64..=128000, default: 2000)
+    #[arg(long, default_value_t = crate::knowledge::rag::DEFAULT_BUDGET_TOKENS)]
+    pub max_tokens: usize,
+    /// Enable 1-hop graph expansion during evaluation
+    #[arg(long)]
+    pub expand_graph: bool,
+    /// Include pinned memories during evaluation
+    #[arg(long)]
+    pub include_pinned: bool,
+    /// Filter evaluation to a specific collection
+    #[arg(long)]
+    pub collection: Option<String>,
+    /// Optional CI gate: exit non-zero if Mean Reciprocal Rank falls below this value (0.0..=1.0)
+    #[arg(long)]
+    pub min_mrr: Option<f64>,
+    /// Project path containing optional knowledge documents
+    #[arg(long, default_value = ".")]
+    pub project: PathBuf,
+    /// Evaluate against project knowledge only
+    #[arg(long)]
+    pub project_only: bool,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -457,6 +634,9 @@ pub struct McpArgs {
     /// Exclude user notes, installed packages and built-in knowledge
     #[arg(long)]
     pub project_only: bool,
+    /// Opt-in: enable safe project-scoped memory write tools (remember/update/link)
+    #[arg(long)]
+    pub allow_write: bool,
 }
 
 #[derive(Debug, Subcommand)]

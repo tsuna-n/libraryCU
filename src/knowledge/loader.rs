@@ -607,9 +607,25 @@ pub fn parse_document_for_source(
         anyhow::bail!("knowledge body must not be empty");
     }
     if let Some(kind) = metadata.kind.as_deref()
-        && !matches!(kind, "note" | "concept" | "troubleshooting")
+        && !super::document::is_valid_kind(kind)
     {
-        anyhow::bail!("kind must be note, concept, or troubleshooting");
+        anyhow::bail!(
+            "kind must be one of: {}",
+            super::document::VALID_KINDS.join(", ")
+        );
+    }
+    if let Some(tier) = metadata.memory_tier.as_deref()
+        && !super::document::is_valid_memory_tier(tier)
+    {
+        anyhow::bail!(
+            "memory_tier must be one of: {}",
+            super::document::VALID_MEMORY_TIERS.join(", ")
+        );
+    }
+    if let Some(confidence) = metadata.confidence
+        && confidence > 100
+    {
+        anyhow::bail!("confidence must be between 0 and 100");
     }
     if let Some(status) = metadata.verification_status.as_deref()
         && !matches!(status, "unverified" | "user-reported" | "recorded-check")

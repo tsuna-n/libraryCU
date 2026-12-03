@@ -15,14 +15,62 @@ const MAX_INPUT_BYTES: u64 = 256 * 1024;
 
 pub fn add(args: AddArgs) -> Result<()> {
     let body = read_input(args.file.as_deref(), args.stdin)?;
-    let entry = knowledge::add_entry(knowledge::AddEntry {
-        id: args.id.as_deref(),
-        title: &args.title,
-        kind: &args.kind,
-        body: &body,
-        project: args.project.as_deref(),
-        overrides: None,
-    })?;
+    let has_extended_metadata = args.tier.is_some()
+        || args.collection.is_some()
+        || args.pinned
+        || args.supersedes.is_some()
+        || args.expires_in_days.is_some()
+        || !args.tags.is_empty()
+        || !args.references.is_empty()
+        || args.language.is_some()
+        || args.tool.is_some()
+        || args.framework.is_some()
+        || args.error_code.is_some();
+
+    let entry = if has_extended_metadata {
+        let expires_at_unix = args.expires_in_days.map(|days| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+                .saturating_add(days.saturating_mul(86_400))
+        });
+        let metadata = knowledge::KnowledgeMetadata {
+            memory_tier: args.tier.clone(),
+            collection: args.collection.clone(),
+            pinned: args.pinned,
+            supersedes: args.supersedes.clone(),
+            expires_at_unix,
+            tags: args.tags.clone(),
+            references: args.references.clone(),
+            language: args.language.clone(),
+            tool: args.tool.clone(),
+            framework: args.framework.clone(),
+            error_code: args.error_code.clone(),
+            source_origin: Some("cli".to_owned()),
+            ..knowledge::KnowledgeMetadata::default()
+        };
+        knowledge::storage::add_entry_with_metadata(
+            knowledge::AddEntry {
+                id: args.id.as_deref(),
+                title: &args.title,
+                kind: &args.kind,
+                body: &body,
+                project: args.project.as_deref(),
+                overrides: None,
+            },
+            metadata,
+        )?
+    } else {
+        knowledge::add_entry(knowledge::AddEntry {
+            id: args.id.as_deref(),
+            title: &args.title,
+            kind: &args.kind,
+            body: &body,
+            project: args.project.as_deref(),
+            overrides: None,
+        })?
+    };
     if args.json {
         println!("{}", serde_json::to_string_pretty(&entry)?);
     } else {
@@ -36,11 +84,31 @@ pub fn add(args: AddArgs) -> Result<()> {
 
 pub fn list(args: ListArgs) -> Result<()> {
     let root = crate::scanner::find_project_root(&args.project)?;
-    let report = knowledge::load_all_documents(&root)?;
+    let scope = if args.project_only {
+        knowledge::retrieval::RetrievalScope::Project
+    } else {
+        knowledge::retrieval::RetrievalScope::All
+    };
+    let report = knowledge::loader::load_all_documents_with_scope(&root, scope)?;
     let documents: Vec<_> = report
         .documents
         .iter()
         .filter(|document| document.effective)
+        .filter(|document| {
+            args.kind
+                .as_deref()
+                .is_none_or(|kind| document.kind.eq_ignore_ascii_case(kind))
+        })
+        .filter(|document| {
+            args.collection.as_deref().is_none_or(|col| {
+                document
+                    .metadata
+                    .collection
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(col))
+            })
+        })
+        .filter(|document| !args.pinned || document.metadata.pinned)
         .take(args.limit.map_or(usize::MAX, |limit| limit.get()))
         .collect();
     let entries: Vec<_> = documents
@@ -54,6 +122,9 @@ pub fn list(args: ListArgs) -> Result<()> {
             source_locator: &document.path,
             verification_status: &document.verification_status,
             overrides: document.metadata.overrides.as_deref(),
+            collection: document.metadata.collection.as_deref(),
+            memory_tier: document.metadata.memory_tier.as_deref(),
+            pinned: document.metadata.pinned,
         })
         .collect();
     if args.json {
@@ -61,12 +132,22 @@ pub fn list(args: ListArgs) -> Result<()> {
     } else {
         println!("libraryCube entries\n");
         for entry in documents {
+            let mut flags = String::new();
+            if entry.metadata.pinned {
+                flags.push_str("; pinned");
+            }
+            if let Some(col) = entry.metadata.collection.as_deref() {
+                flags.push_str(&format!("; collection:{col}"));
+            }
             println!(
-                "{}\n  {} [{}; {}]\n  {}",
+                "{}\n  {} [{}; {}{flags}]\n  {}",
                 entry.source_id, entry.title, entry.kind, entry.verification_status, entry.path
             );
             if let Some(target) = &entry.metadata.overrides {
                 println!("  Overrides: {target}");
+            }
+            if let Some(target) = &entry.metadata.supersedes {
+                println!("  Supersedes: {target}");
             }
         }
     }
@@ -77,6 +158,10 @@ pub fn list(args: ListArgs) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Serialize)]
@@ -90,6 +175,12 @@ struct EntrySummary<'a> {
     verification_status: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     overrides: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    collection: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memory_tier: Option<&'a str>,
+    #[serde(skip_serializing_if = "is_false")]
+    pinned: bool,
 }
 
 pub fn inspect(args: InspectArgs) -> Result<()> {
