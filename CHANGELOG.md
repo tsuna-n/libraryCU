@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.8.0-beta.1 — Data, Memory & RAG DevTools (2026-12-03)
+
+### Added
+
+- **Local-First RAG Core**: Markdown-structure-aware chunker (heading breadcrumbs,
+  fence-safe code blocks, bilingual markers, deterministic offline token estimation),
+  versioned incremental disk cache (`.lbc/cache/rag-index-v1.json`), pluggable
+  `EmbeddingProvider` cosine similarity interface, and hybrid multi-signal RRF
+  retrieval (`Exact/Anchor + 4-field BM25F + Code/Identifier Trigrams + Optional Vector`).
+- **`lbc context`**: Token-budgeted RAG context packer with `markdown`, `xml`, and
+  `json` formats, per-document diversity cap, adjacent chunk merging, near-duplicate
+  suppression, `--expand-graph`, `--include-pinned`, `--collection`/`--kind` filters,
+  and `--trace` pipeline debugger.
+- **Structured Developer Memory & Knowledge Graph**: Extended memory kinds
+  (`decision`, `fact`, `preference`, `pattern`, `incident`, `architecture`) and
+  metadata (`memory_tier`, `collection`, `pinned`, `confidence`, `expires_at_unix`,
+  `supersedes`, `source_origin`), plus `lbc graph` for bidirectional backlinks,
+  multi-hop traversal, hub summaries, and safe `--link-to` / `--supersedes` edits.
+- **Upgraded MCP Server (`lbc mcp`)**: Added read-only `get_context`,
+  `list_memories`, `traverse_graph`, and MCP Resources (`resources/list`,
+  `resources/read`), plus opt-in `--allow-write` unlocking project-scoped
+  `remember_memory`, `update_memory`, and `link_memories` with secret redaction
+  and revision history.
+- **Data Ingestion & Native RAG Eval**: Added `lbc ingest` for local Markdown trees
+  and JSON/JSONL datasets (with `--dry-run`, `--update`, and manual-note protection)
+  and `lbc eval` for offline JSON/JSONL RAG evaluation (Top-1, Recall, Precision,
+  MRR, No-Match accuracy, token usage, latency percentiles, and `--min-mrr` CI gate).
+- Enhanced `lbc index` (`--stats`, `--rebuild`, `--no-cache`), `lbc search --trace`,
+  `lbc add` (structured memory flags), and `lbc list` (`--kind`, `--collection`,
+  `--pinned`, `--project-only`).
+
 ## 0.7.1 — Offline retrieval
 
 ### Added

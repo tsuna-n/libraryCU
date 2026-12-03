@@ -1,6 +1,6 @@
 [package]
 name = "librarycube"
-version = "0.7.1"
+version = "0.8.0-beta.1"
 edition = "2024"
 description = "A local-first developer knowledge engine with offline retrieval"
 license = "MIT"

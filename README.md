@@ -11,7 +11,7 @@ worked. The engine runs offline and uses deterministic retrieval over local know
 Prebuilt binaries need **no Rust**. Platforms: Windows x86-64, Linux x86-64
 (glibc), and universal macOS (Apple Silicon and Intel).
 
-**Current source version is 0.7.1.** Use the source installation below until
+**Current source version is 0.8.0-beta.1.** Use the source installation below until
 verified binary assets are available. The public `v0.5.0` release had zero assets
 when checked on 2026-11-12. [Changelog](CHANGELOG.md).
 
@@ -26,19 +26,19 @@ A checksum downloaded beside an untrusted archive is not independent authenticat
 Linux:
 
 ```bash
-bash install.sh --archive ~/Downloads/lbc-0.7.1-x86_64-unknown-linux-gnu.tar.gz --sha256 TRUSTED_SHA256
+bash install.sh --archive ~/Downloads/lbc-0.8.0-beta.1-x86_64-unknown-linux-gnu.tar.gz --sha256 TRUSTED_SHA256
 ```
 
 macOS:
 
 ```bash
-bash install.sh --archive ~/Downloads/lbc-0.7.1-universal-apple-darwin.tar.gz --sha256 TRUSTED_SHA256
+bash install.sh --archive ~/Downloads/lbc-0.8.0-beta.1-universal-apple-darwin.tar.gz --sha256 TRUSTED_SHA256
 ```
 
 Windows PowerShell:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Archive "$HOME\Downloads\lbc-0.7.1-x86_64-pc-windows-msvc.zip" -Sha256 TRUSTED_SHA256
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Archive "$HOME\Downloads\lbc-0.8.0-beta.1-x86_64-pc-windows-msvc.zip" -Sha256 TRUSTED_SHA256
 ```
 
 Unix installs to `~/.local/bin`; ensure it is on `PATH`. Windows installs to
@@ -100,8 +100,8 @@ When relevance is comparable, sources rank project → user → installed packag
 builtin. Use `--project PATH` to select an exact directory; LBC does not search
 upward for a project root.
 
-The everyday commands are `learn`, `add`, `search`, `ask`, `inspect`, `edit`,
-and `explain`. Try `lbc --help` or `lbc COMMAND --help`.
+The everyday commands are `learn`, `add`, `search`, `context`, `graph`, `ingest`,
+`eval`, `ask`, `inspect`, `edit`, and `explain`. Try `lbc --help` or `lbc COMMAND --help`.
 For an optional keyboard browser, run `lbc tui`: `/` searches, arrows select,
 Enter inspects, and `q` quits. [TUI controls and limits](docs/terminal-experience.md).
 Enable [shell completion](docs/shell-completion.md) with `lbc completions bash`,
@@ -111,8 +111,9 @@ available for compatible saved proposals and recovery records.
 
 Codex, Claude Code, OpenCode, and other coding agents can consume CLI
 `--json` output or use
-`lbc mcp --project /absolute/path/to/project --project-only` for three read-only
-tools over stdio. See the [Codex CLI and OpenCode setup](docs/mcp.md).
+`lbc mcp --project /absolute/path/to/project --project-only` for six read-only
+tools and MCP resources over stdio (add `--allow-write` to opt into safe
+project-scoped memory writes). See the [Codex CLI and OpenCode setup](docs/mcp.md).
 Optional [VS Code tasks and Neovim Lua](docs/editor-integration.md) send
 selections or error logs through the CLI. `search`, `ask`, and `explain` also
 accept `--project-only`. See [project memory](docs/project-memory.md) for scope
@@ -152,7 +153,7 @@ for config, JSON, and saved proposal compatibility.
 
 ## Release status and integrity
 
-Publishing `v0.7.1` requires hosted CI, source identity checks, native signing,
+Publishing `v0.8.0-beta.1` requires hosted CI, source identity checks, native signing,
 and owner approval. [Release procedure](docs/circleci.md).
 
 Use `lbc-main-reviewed-signed-ci` as the GitHub ruleset name for `main`.
