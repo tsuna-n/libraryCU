@@ -24,6 +24,38 @@ empty input, and retains the 2 MB input bound. For large or sensitive text,
 prefer stdin or a saved log over process arguments. Optional [VS Code and Neovim
 examples](editor-integration.md) send selections and logs without shell evaluation.
 
+## RAG context packing, incremental index, and trace debugging
+
+`lbc context QUERY [OPTIONS]` assembles token-budgeted, cited Markdown chunks from
+local knowledge using Markdown-structure-aware chunking and hybrid Reciprocal Rank
+Fusion (exact error/ID anchors, 4-field chunk BM25F, identifier trigrams, and
+optional local vector embeddings).
+
+```bash
+lbc context "E0308 String to &str" --max-tokens 1500 --format xml --trace
+lbc context "deployment" --project /path/to/project --project-only --format json --trace
+```
+
+Options:
+- `--max-tokens N` (64..=128000, default `2000`): hard token ceiling including citation overhead.
+- `--format markdown|xml|json` (default `markdown`): output framing (`xml` is prompt-ready for coding agents; `json` includes `status`, `used_tokens`, `chunks`, `verified_for_current_problem: false`, and optional `trace`).
+- `--max-chunks-per-doc N` (1..=50, default `3`): diversity cap per document.
+- `--min-score FLOAT`: optional minimum RRF score floor.
+- `--no-merge` / `--no-dedup`: disable adjacent-chunk merging or near-duplicate chunk suppression.
+- `--trace`: emit the full RAG pipeline trace (cache state, per-signal scores, and why each candidate was `SELECTED`, `MERGED_INTO`, `DEDUP`, `DROPPED(doc_cap|budget|min_score)`, or `ABSTAINED`). In `markdown`/`xml` modes the trace goes to stderr so stdout stays pipe-clean; in `json` mode it is embedded under `"trace"`.
+- `--no-cache`, `--project PATH`, `--project-only`: control cache persistence and retrieval scope.
+
+`lbc index [--stats] [--rebuild] [--no-cache] [--project PATH] [--json]` validates
+documents and syncs the rebuildable incremental chunk cache under
+`<project>/.lbc/cache/rag-index-v1.json`. Uninitialized or read-only directories
+degrade cleanly to in-memory chunking without creating files; `--rebuild` explicitly
+initializes `.lbc/.gitignore` and rewrites the cache.
+
+`lbc search QUERY --trace` preserves the existing `lbc search` ranking and default
+JSON array schema when `--trace` is omitted. Passing `--trace` prints chunk-level
+RAG diagnostics to stderr in text mode, or returns `{"results": [...], "trace": {...}}`
+with `--json`.
+
 ## Terminal browser and completion
 
 `lbc tui [--project PATH]` opens an optional, read-only Search/List/Inspect browser.

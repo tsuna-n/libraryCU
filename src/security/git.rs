@@ -117,6 +117,7 @@ pub fn check(project: &Path) -> Result<GitSafetyReport> {
         // Probe absent paths too, so today's empty stores cannot hide unsafe defaults.
         let probes = [
             ".lbc/recovery.key",
+            ".lbc/cache/rag-index-v1.json",
             ".lbc/fixes/git-safety-probe.json",
             ".lbc/proposals/git-safety-probe.json",
             ".lbc/history/git-safety-probe.json",

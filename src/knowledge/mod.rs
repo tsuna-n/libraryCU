@@ -5,6 +5,7 @@ pub mod duplicates;
 pub mod index;
 pub mod loader;
 pub mod packages;
+pub mod rag;
 pub mod retrieval;
 pub mod search;
 pub mod storage;

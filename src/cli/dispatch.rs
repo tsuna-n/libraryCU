@@ -30,6 +30,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         Command::ApplyProposal(args) => commands::fix::apply_proposal(args),
         Command::Rollback(args) => commands::fix::rollback(args),
         Command::Search(args) => commands::search::run(args),
+        Command::Context(args) => commands::context::run(args),
         Command::Mcp(args) => crate::mcp::run(args),
         Command::Tui(args) => commands::tui::run(args, cli.no_color),
         Command::Completions(args) => commands::completions::run(args),

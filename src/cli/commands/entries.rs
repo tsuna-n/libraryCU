@@ -139,6 +139,10 @@ struct IndexReport<'a> {
     invalid_documents: usize,
     invalid: &'a [knowledge::InvalidDocument],
     persistent_cache: bool,
+    chunks: usize,
+    total_tokens: usize,
+    avg_chunk_tokens: usize,
+    cache: knowledge::rag::CacheStats,
 }
 
 pub fn index(args: IndexArgs) -> Result<()> {
@@ -148,6 +152,28 @@ pub fn index(args: IndexArgs) -> Result<()> {
         invalid.path = crate::security::redact_sensitive(&invalid.path);
         invalid.error = crate::security::redact_sensitive(&invalid.error);
     }
+    let effective_docs: Vec<_> = report
+        .documents
+        .iter()
+        .filter(|document| document.effective)
+        .cloned()
+        .collect();
+    let synced = knowledge::rag::sync_chunks(
+        &root,
+        &effective_docs,
+        knowledge::rag::ChunkConfig::default(),
+        None,
+        knowledge::rag::CacheOptions {
+            allow_disk: !args.no_cache,
+            force_rebuild: args.rebuild,
+            create_dir_if_missing: args.rebuild,
+        },
+    )?;
+    let chunk_count = synced.chunks.len();
+    let total_tokens: usize = synced.chunks.iter().map(|c| c.token_estimate).sum();
+    let avg_chunk_tokens = total_tokens.checked_div(chunk_count).unwrap_or(0);
+    let persistent_cache = synced.stats.persistent_cache;
+
     let output = IndexReport {
         status: if report.invalid.is_empty() {
             "valid"
@@ -155,22 +181,45 @@ pub fn index(args: IndexArgs) -> Result<()> {
             "invalid_documents_found"
         },
         documents: report.documents.len(),
-        effective_documents: report
-            .documents
-            .iter()
-            .filter(|document| document.effective)
-            .count(),
+        effective_documents: effective_docs.len(),
         invalid_documents: report.invalid.len(),
         invalid: &report.invalid,
-        persistent_cache: false,
+        persistent_cache,
+        chunks: chunk_count,
+        total_tokens,
+        avg_chunk_tokens,
+        cache: synced.stats,
     };
     if args.json {
         println!("{}", serde_json::to_string_pretty(&output)?);
     } else {
+        let state_summary = if output.persistent_cache {
+            format!("incremental cache ({})", output.cache.status)
+        } else {
+            "rebuilt in memory (no persistent cache)".to_owned()
+        };
         println!(
-            "Knowledge index\n  Documents: {}\n  Effective: {}\n  Invalid: {}\n  Retrieval state: rebuilt in memory (no persistent cache)",
-            output.documents, output.effective_documents, output.invalid_documents
+            "Knowledge index\n  Documents: {}\n  Effective: {}\n  Invalid: {}\n  Chunks: {}\n  Retrieval state: {}",
+            output.documents,
+            output.effective_documents,
+            output.invalid_documents,
+            output.chunks,
+            state_summary
         );
+        if args.stats {
+            println!(
+                "  Tokens: {} total (avg ~{} per chunk)\n  Cache sync: {} cached, {} rechunked, {} pruned",
+                output.total_tokens,
+                output.avg_chunk_tokens,
+                output.cache.cached_docs,
+                output.cache.rechunked_docs,
+                output.cache.pruned_docs
+            );
+            if let Some(path) = &output.cache.cache_path {
+                let bytes = output.cache.cache_bytes.unwrap_or(0);
+                println!("  Cache file: {path} ({bytes} bytes)");
+            }
+        }
         for invalid in output.invalid {
             eprintln!(
                 "lbc: invalid knowledge document {}\n  {}",

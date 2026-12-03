@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -67,6 +67,8 @@ pub enum Command {
     Rollback(RollbackArgs),
     /// Search local technical knowledge
     Search(SearchArgs),
+    /// Pack token-budgeted RAG context with citations and optional pipeline trace
+    Context(ContextArgs),
     /// Serve read-only knowledge tools over MCP stdio (optional)
     Mcp(McpArgs),
     /// Browse, search and inspect local knowledge interactively (terminal required)
@@ -261,6 +263,15 @@ pub struct EditArgs {
 pub struct IndexArgs {
     #[arg(long, default_value = ".")]
     pub project: PathBuf,
+    /// Force full re-chunking and rewrite the local incremental RAG cache
+    #[arg(long, conflicts_with = "no_cache")]
+    pub rebuild: bool,
+    /// Show chunk, token, and incremental cache statistics
+    #[arg(long)]
+    pub stats: bool,
+    /// Validate in memory without reading or writing the persistent cache
+    #[arg(long)]
+    pub no_cache: bool,
     #[arg(long)]
     pub json: bool,
 }
@@ -387,9 +398,55 @@ pub struct SearchArgs {
     /// Retrieve only this project's knowledge, excluding shared stores
     #[arg(long)]
     pub project_only: bool,
+    /// Emit RAG pipeline trace diagnostics (stderr in text mode, embedded in JSON)
+    #[arg(long)]
+    pub trace: bool,
     /// Output machine-readable JSON
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ContextFormatArg {
+    Markdown,
+    Xml,
+    Json,
+}
+
+#[derive(Debug, Args)]
+pub struct ContextArgs {
+    /// Query, error message, or topic to assemble RAG context for
+    pub query: String,
+    /// Token budget ceiling (64..=128000, default: 2000)
+    #[arg(long, default_value_t = crate::knowledge::rag::DEFAULT_BUDGET_TOKENS)]
+    pub max_tokens: usize,
+    /// Output format: markdown, xml, or json
+    #[arg(long, value_enum, default_value_t = ContextFormatArg::Markdown)]
+    pub format: ContextFormatArg,
+    /// Maximum chunks selected from any single document (1..=50, default: 3)
+    #[arg(long, default_value_t = crate::knowledge::rag::DEFAULT_MAX_CHUNKS_PER_DOC)]
+    pub max_chunks_per_doc: usize,
+    /// Optional minimum RRF score floor
+    #[arg(long)]
+    pub min_score: Option<f32>,
+    /// Disable merging adjacent chunks from the same document
+    #[arg(long)]
+    pub no_merge: bool,
+    /// Disable near-duplicate chunk suppression
+    #[arg(long)]
+    pub no_dedup: bool,
+    /// Emit full RAG pipeline trace (stderr for markdown/xml, JSON field for json)
+    #[arg(long)]
+    pub trace: bool,
+    /// Bypass persistent incremental cache read/write
+    #[arg(long)]
+    pub no_cache: bool,
+    /// Project path containing optional knowledge documents
+    #[arg(long, default_value = ".")]
+    pub project: PathBuf,
+    /// Retrieve only this project's knowledge, excluding shared stores
+    #[arg(long)]
+    pub project_only: bool,
 }
 
 #[derive(Debug, Args)]

@@ -412,7 +412,7 @@ fn retrieve_documents_for_project(
     })
 }
 
-fn search_index(
+pub(crate) fn search_index(
     index: &KnowledgeIndex,
     query: &str,
     language: &str,
