@@ -632,9 +632,11 @@ where
     );
     if no_replace {
         temp.persist_noclobber(path)
+            .map_err(|err| err.error)
             .context("refusing to overwrite new file destination")?;
     } else {
         temp.persist(path)
+            .map_err(|err| err.error)
             .with_context(|| format!("failed to replace {} atomically", path.display()))?;
     }
     sync_directory(parent)?;
