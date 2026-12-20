@@ -290,6 +290,7 @@ fn windows_verified_zip_install_path_and_uninstall_preserve_user_data() {
     let script = root.path().join("test-install.ps1");
     fs::write(&script, r#"
 $ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $package = 'lbc-' + $env:TEST_VERSION + '-x86_64-pc-windows-msvc'
 $archive = Join-Path $env:TEST_ROOT 'download.zip'
