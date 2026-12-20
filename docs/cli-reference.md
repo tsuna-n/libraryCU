@@ -621,7 +621,7 @@ The [2026-11-08 release audit](release-readiness-2026-11-08.md) records fresh
 GitHub/CircleCI findings, local fixes, validation and the remaining owner gates.
 No production release was published by this work.
 
-The current source version is `0.7.1`. Publishing production assets requires
+The current source version is `0.8.0`. Publishing production assets requires
 hosted CI, native signing, and owner approval. [Changelog](../CHANGELOG.md).
 As rechecked on 2026-11-12, GitHub does expose an empty public `v0.5.0`
 Release despite its DRAFT title/body. This is a release-state inconsistency,
@@ -653,7 +653,7 @@ The tag workflow now requires Windows Authenticode and macOS Developer ID,
 hardened runtime, notarization and a stapled DMG before production packaging.
 These executable jobs have not run with production credentials. Candidates
 remain unsigned on Windows and ad-hoc signed on macOS; no production native
-trust or valid production `v0.7.1` release is claimed. See the
+trust or valid production `v0.8.0` release is claimed. See the
 [native signing and independent verification runbook](native-code-signing.md).
 The DMG is the offline-ticket delivery path; a raw tar cannot carry a stapled
 ticket. Certificate trust does not guarantee absence of SmartScreen prompts.

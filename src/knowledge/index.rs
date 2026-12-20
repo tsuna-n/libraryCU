@@ -21,6 +21,227 @@ const ENGLISH_MARKER: &str = "<!-- lbc:en -->";
 const THAI_MARKER: &str = "<!-- lbc:th -->";
 pub const PYTHON_ERROR_FALLBACK_REASON: &str = "python error fallback";
 
+#[derive(Default)]
+struct TermPosting {
+    doc_idx: usize,
+    title_hits: u32,
+    body_hits: u32,
+}
+
+pub(super) struct Fields {
+    pub source_id: String,
+    pub id: String,
+    pub code: Option<String>,
+    pub title: String,
+    pub body: String,
+    pub keywords: Vec<String>,
+    pub phrases: Vec<String>,
+    pub tool: Option<String>,
+    pub language: Option<String>,
+}
+
+impl Fields {
+    fn new(document: &KnowledgeDocument) -> Self {
+        let meta = &document.metadata;
+        let keywords: Vec<_> = meta
+            .keywords
+            .iter()
+            .chain(&meta.tags)
+            .map(|v| v.to_lowercase())
+            .collect();
+        let mut phrases: Vec<_> = keywords
+            .iter()
+            .filter(|v| v.contains(' ') || v.chars().any(is_thai))
+            .cloned()
+            .collect();
+        // Source titles often prefix the symptom with the tool and append
+        // a parenthesized code. Keep the original title for exact scoring.
+        let title = document.title.to_lowercase();
+        let symptom = title
+            .split_once(" - ")
+            .map_or("", |(_, s)| s)
+            .split(" (")
+            .next()
+            .unwrap_or_default()
+            .trim();
+        if distinctive(symptom) && !phrases.iter().any(|v| v == symptom) {
+            phrases.push(symptom.to_owned());
+        }
+        for keyword in &keywords {
+            if keyword.matches('-').count() >= 2 {
+                let phrase = keyword.replace('-', " ");
+                if distinctive(&phrase) && !phrases.contains(&phrase) {
+                    phrases.push(phrase);
+                }
+            }
+        }
+        Self {
+            source_id: document.source_id.to_lowercase(),
+            id: meta.id.to_lowercase(),
+            code: meta.error_code.as_deref().map(str::to_lowercase),
+            title,
+            body: document.body.to_lowercase(),
+            keywords,
+            phrases,
+            tool: meta.tool.as_deref().map(str::to_lowercase),
+            language: meta.language.as_deref().map(str::to_lowercase),
+        }
+    }
+
+    fn family(&self) -> Option<&'static str> {
+        self.language
+            .as_deref()
+            .and_then(language_family)
+            .or_else(|| self.tool.as_deref().and_then(language_family))
+    }
+
+    pub fn matches_id(&self, query: &str) -> bool {
+        contains_identifier(query, &self.source_id) || query == self.id
+    }
+}
+
+// Split lower-to-upper and acronym-to-word boundaries (HTTPServer).
+fn split_symbol(word: &str, mut emit: impl FnMut(&str)) {
+    if word.eq_ignore_ascii_case("javascript")
+        || word.eq_ignore_ascii_case("typescript")
+        || word.ends_with("Error")
+        || word.ends_with("Exception")
+    {
+        emit(word);
+        return;
+    }
+    let bytes = word.as_bytes();
+    let mut start = 0;
+    for i in 1..bytes.len() {
+        if bytes[i].is_ascii_uppercase()
+            && (bytes[i - 1].is_ascii_lowercase()
+                || (bytes[i - 1].is_ascii_uppercase()
+                    && bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase)))
+        {
+            emit(&word[start..i]);
+            start = i;
+        }
+    }
+    emit(&word[start..]);
+}
+
+impl TermPosting {
+    fn record(list: &mut Vec<Self>, doc_idx: usize, title: bool) {
+        if list.last().is_none_or(|p| p.doc_idx != doc_idx) {
+            list.push(Self {
+                doc_idx,
+                ..Default::default()
+            });
+        }
+        if let Some(p) = list.last_mut() {
+            if title {
+                p.title_hits += 1;
+            } else {
+                p.body_hits += 1;
+            }
+        }
+    }
+}
+
+// Both backends visit exactly the same terms, including whole symbols and parts.
+fn visit_terms(text: &str, mut emit: impl FnMut(&str)) {
+    let mut add = |term: &str| {
+        if term.len() >= 2 && (term.is_ascii() || !term.chars().any(is_thai)) {
+            emit(term);
+        }
+    };
+    for word in text.split(|c: char| !c.is_alphanumeric()) {
+        if word.len() < 2 {
+            continue;
+        }
+        add(word);
+        split_symbol(word, |part| {
+            if part != word {
+                add(part)
+            }
+        });
+    }
+}
+
+type Postings = HashMap<String, Vec<TermPosting>>;
+
+// Find candidate words in the already folded text, then use the original
+// spelling to verify whole-word and camel-case boundaries. Consume each
+// candidate word once, including repeated and overlapping substrings.
+fn count_hits(original: &str, folded: &str, key: &str, limit: u32) -> u32 {
+    let mut hits = 0;
+    let mut offset = 0;
+    while let Some(relative) = folded[offset..].find(key) {
+        let at = offset + relative;
+        let start = original[..at]
+            .char_indices()
+            .rev()
+            .find(|(_, c)| !c.is_alphanumeric())
+            .map_or(0, |(i, c)| i + c.len_utf8());
+        let end = original[at..]
+            .find(|c: char| !c.is_alphanumeric())
+            .map_or(original.len(), |n| at + n);
+        let word = &original[start..end];
+        if word.eq_ignore_ascii_case(key) {
+            hits += 1;
+        } else {
+            split_symbol(word, |part| {
+                hits += u32::from(part.eq_ignore_ascii_case(key))
+            });
+        }
+        if hits >= limit {
+            break;
+        }
+        offset = end;
+    }
+    hits
+}
+
+fn query_postings(
+    documents: &[KnowledgeDocument],
+    fields: &[Fields],
+    terms: &[String],
+) -> Postings {
+    let mut wanted: Postings = terms
+        .iter()
+        .filter(|t| !t.chars().any(is_thai))
+        .map(|term| (term.clone(), Vec::new()))
+        .collect();
+    if wanted.is_empty() {
+        return wanted;
+    }
+    let direct = wanted.len() <= 32 && wanted.keys().all(|key| key.is_ascii());
+    for (position, (doc, field)) in documents.iter().zip(fields).enumerate() {
+        for (text, folded, title) in [
+            (&doc.title, &field.title, true),
+            (&doc.body, &field.body, false),
+        ] {
+            // Non-ASCII case conversion can change byte offsets. Long queries
+            // also benefit from a single pass through the text.
+            if direct && text.eq_ignore_ascii_case(folded) {
+                for (term, list) in &mut wanted {
+                    // Fast substring rejection avoids boundary walks on misses.
+                    if !folded.contains(term.as_str()) {
+                        continue;
+                    }
+                    for _ in
+                        0..count_hits(text, folded, term, if title { 1 } else { MAX_BODY_HITS })
+                    {
+                        TermPosting::record(list, position, title);
+                    }
+                }
+            } else {
+                visit_terms(text, |term| {
+                    if let Some(list) = wanted.get_mut(&term.to_lowercase()) {
+                        TermPosting::record(list, position, title);
+                    }
+                });
+            }
+        }
+    }
+    wanted
+}
+
 /// Precomputed lookup structures over the knowledge store.
 ///
 /// Building the index normalizes keys once so repeated searches avoid
@@ -32,14 +253,18 @@ pub struct KnowledgeIndex {
     by_keyword: HashMap<String, Vec<usize>>,
     by_category: HashMap<String, Vec<usize>>,
     by_tool: HashMap<String, Vec<usize>>,
-    titles: Vec<String>,
-    bodies: Vec<String>,
+    fields: Vec<Fields>,
+    postings: Option<Postings>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SearchResult {
     #[serde(skip_serializing)]
     pub document: KnowledgeDocument,
+    #[serde(skip)]
+    doc_idx: usize,
+    #[serde(skip)]
+    pub(super) complete_symptom: bool,
     pub source_id: String,
     pub title: String,
     pub kind: String,
@@ -56,6 +281,24 @@ pub struct SearchResult {
 
 impl KnowledgeIndex {
     pub fn build(documents: Vec<KnowledgeDocument>) -> Self {
+        let mut index = Self::metadata_index(documents, false);
+        let mut postings = Postings::new();
+        for (position, doc) in index.documents.iter().enumerate() {
+            for (text, title) in [(&doc.title, true), (&doc.body, false)] {
+                visit_terms(text, |term| {
+                    TermPosting::record(
+                        postings.entry(term.to_lowercase()).or_default(),
+                        position,
+                        title,
+                    )
+                });
+            }
+        }
+        index.postings = Some(postings);
+        index
+    }
+
+    pub(super) fn metadata_index(documents: Vec<KnowledgeDocument>, ascii_only: bool) -> Self {
         let count = documents.len();
         let mut index = Self {
             documents,
@@ -64,8 +307,8 @@ impl KnowledgeIndex {
             by_keyword: HashMap::new(),
             by_category: HashMap::new(),
             by_tool: HashMap::new(),
-            titles: Vec::with_capacity(count),
-            bodies: Vec::with_capacity(count),
+            fields: Vec::with_capacity(count),
+            postings: None,
         };
         for (position, document) in index.documents.iter().enumerate() {
             let metadata = &document.metadata;
@@ -77,22 +320,21 @@ impl KnowledgeIndex {
                     .push(position);
             }
             for tag in &metadata.tags {
-                add_lookup_value(&mut index.by_tag, tag, position);
+                add_lookup_value(&mut index.by_tag, tag, position, ascii_only);
             }
             if let Some(framework) = &metadata.framework {
-                add_lookup_value(&mut index.by_tag, framework, position);
+                add_lookup_value(&mut index.by_tag, framework, position, ascii_only);
             }
             for keyword in &metadata.keywords {
-                add_lookup_value(&mut index.by_keyword, keyword, position);
+                add_lookup_value(&mut index.by_keyword, keyword, position, ascii_only);
             }
             if let Some(category) = metadata.category.as_deref() {
-                add_lookup_value(&mut index.by_category, category, position);
+                add_lookup_value(&mut index.by_category, category, position, ascii_only);
             }
             if let Some(tool) = metadata.tool.as_deref() {
-                add_lookup_value(&mut index.by_tool, tool, position);
+                add_lookup_value(&mut index.by_tool, tool, position, ascii_only);
             }
-            index.titles.push(document.title.to_lowercase());
-            index.bodies.push(document.body.to_lowercase());
+            index.fields.push(Fields::new(document));
         }
         index
     }
@@ -130,14 +372,15 @@ impl KnowledgeIndex {
 
     pub(super) fn has_explicit_identifier(&self, query: &str) -> bool {
         let query = query.trim().to_lowercase();
-        self.documents.iter().any(|document| {
-            contains_identifier(&query, &document.source_id.to_lowercase())
-                || query == document.metadata.id.to_lowercase()
-        })
+        self.fields.iter().any(|f| f.matches_id(&query))
+    }
+
+    pub(super) fn fields(&self, result: &SearchResult) -> &Fields {
+        &self.fields[result.doc_idx]
     }
 
     pub fn search_with_language(&self, query: &str, language: &str) -> Vec<SearchResult> {
-        self.search_with_context(query, language, None, |_, results| results)
+        self.search_with_context(query, language, None, false, |_, _, results| results)
     }
 
     pub(super) fn search_with_project(
@@ -145,9 +388,10 @@ impl KnowledgeIndex {
         query: &str,
         language: &str,
         project: &crate::scanner::ProjectInfo,
-        select: impl FnOnce(&str, Vec<SearchResult>) -> Vec<SearchResult>,
+        diagnostic: bool,
+        select: impl FnOnce(&KnowledgeIndex, &str, Vec<SearchResult>) -> Vec<SearchResult>,
     ) -> Vec<SearchResult> {
-        self.search_with_context(query, language, Some(project), select)
+        self.search_with_context(query, language, Some(project), diagnostic, select)
     }
 
     fn search_with_context(
@@ -155,14 +399,28 @@ impl KnowledgeIndex {
         query: &str,
         language: &str,
         project: Option<&crate::scanner::ProjectInfo>,
-        select: impl FnOnce(&str, Vec<SearchResult>) -> Vec<SearchResult>,
+        diagnostic: bool,
+        select: impl FnOnce(&KnowledgeIndex, &str, Vec<SearchResult>) -> Vec<SearchResult>,
     ) -> Vec<SearchResult> {
         let normalized = query.trim().to_lowercase();
         if normalized.is_empty() {
             return Vec::new();
         }
-        let terms = query_terms(&normalized);
+        // A compiler's unknown variable is a single piece of log noise.
+        // Splitting it penalizes coverage and broadens exception names to "error".
+        let terms =
+            if diagnostic || normalized.contains("error:") || normalized.contains("exception:") {
+                query_terms(&normalized)
+            } else {
+                symbol_query_terms(query, &normalized)
+            };
         let query_language = query_language(query);
+        // Do not infer a missing member from a shared namespace alone.
+        let single_symbol = terms.len() > 1
+            && normalized
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ':'))
+            && !normalized.chars().any(is_thai);
 
         let mut scores = vec![0u32; self.documents.len()];
         let mut matched_terms = vec![vec![false; terms.len()]; self.documents.len()];
@@ -187,11 +445,8 @@ impl KnowledgeIndex {
                 }
             }
         }
-        for (position, document) in self.documents.iter().enumerate() {
-            let source_id = document.source_id.to_lowercase();
-            if contains_identifier(&normalized, &source_id)
-                || normalized == document.metadata.id.to_lowercase()
-            {
+        for (position, fields) in self.fields.iter().enumerate() {
+            if fields.matches_id(&normalized) {
                 credit(
                     position,
                     IDENTIFIER_WEIGHT,
@@ -199,39 +454,56 @@ impl KnowledgeIndex {
                     "exact identifier",
                 );
                 for (index, term) in terms.iter().enumerate() {
-                    if contains_term(&source_id, term) {
+                    if contains_term(&fields.source_id, term) {
                         matched_terms[position][index] = true;
                     }
                 }
             }
-            if contains_term(&self.titles[position], &normalized) {
+            if contains_term(&fields.title, &normalized) {
                 credit(position, TITLE_WEIGHT, TITLE_WEIGHT, "title match");
             }
-            for (term_index, term) in terms.iter().enumerate() {
-                if contains_term(&self.titles[position], term) {
+        }
+        let transient;
+        let postings = match &self.postings {
+            Some(full) => full,
+            None => {
+                transient = query_postings(&self.documents, &self.fields, &terms);
+                &transient
+            }
+        };
+        let mut rarity = vec![0u32; self.len()];
+        let mut touched = Vec::new();
+        for (term_index, key) in terms.iter().enumerate() {
+            touched.clear();
+            let mut hit = |position: usize, title_hits: u32, body_hits: u32| {
+                if title_hits > 0 || body_hits > 0 {
+                    touched.push(position);
                     matched_terms[position][term_index] = true;
+                    let title = if title_hits > 0 { TERM_TITLE_WEIGHT } else { 0 };
                     credit(
                         position,
-                        TERM_TITLE_WEIGHT,
+                        title + TERM_BODY_WEIGHT * body_hits.min(MAX_BODY_HITS),
                         TERM_TITLE_WEIGHT,
                         "keyword match",
                     );
                 }
-                let hits = term_matches(&self.bodies[position], term)
-                    .take(MAX_BODY_HITS as usize)
-                    .count() as u32;
-                if hits > 0 {
-                    matched_terms[position][term_index] = true;
-                    credit(
-                        position,
-                        TERM_BODY_WEIGHT * hits,
-                        TERM_BODY_WEIGHT,
-                        "keyword match",
+            };
+            if key.chars().any(is_thai) {
+                // Thai fragments match inside unsegmented text.
+                for (i, f) in self.fields.iter().enumerate() {
+                    hit(
+                        i,
+                        contains_term(&f.title, key) as u32,
+                        term_matches(&f.body, key)
+                            .take(MAX_BODY_HITS as usize)
+                            .count() as u32,
                     );
+                }
+            } else if let Some(list) = postings.get(key) {
+                for p in list {
+                    hit(p.doc_idx, p.title_hits, p.body_hits);
                 }
             }
-        }
-        for (term_index, key) in terms.iter().enumerate() {
             for positions in [
                 self.by_tag.get(key),
                 self.by_keyword.get(key),
@@ -242,47 +514,96 @@ impl KnowledgeIndex {
             .flatten()
             {
                 for &position in positions {
+                    if !matched_terms[position][term_index] {
+                        touched.push(position);
+                    }
                     matched_terms[position][term_index] = true;
                     credit(position, METADATA_WEIGHT, METADATA_WEIGHT, "metadata match");
                 }
             }
-        }
-
-        // Multiword metadata is evidence only when the whole phrase is present.
-        // Individual generic words must not masquerade as a phrase match.
-        for (position, document) in self.documents.iter().enumerate() {
-            for phrase in document
-                .metadata
-                .keywords
-                .iter()
-                .chain(&document.metadata.tags)
-            {
-                let phrase = phrase.to_lowercase();
-                if (phrase.contains(' ') || phrase.chars().any(is_thai))
-                    && contains_term(&normalized, &phrase)
-                {
-                    phrase_lengths[position] = phrase_lengths[position].max(phrase.chars().count());
-                    credit(position, METADATA_WEIGHT, METADATA_WEIGHT, "metadata match");
-                    for (index, term) in terms.iter().enumerate() {
-                        if contains_term(&phrase, term) {
-                            matched_terms[position][index] = true;
-                        }
-                    }
-                    query_phrases.push(phrase);
+            // Integer inverse document frequency. The strongest rare term
+            // adds at most 9 points, below one source tier.
+            if !touched.is_empty() {
+                let bonus = (9 * (self.len() - touched.len()) / self.len()) as u32;
+                for &i in &touched {
+                    rarity[i] = rarity[i].max(bonus);
                 }
             }
         }
 
+        // Multiword metadata requires the complete phrase.
+        for (position, fields) in self.fields.iter().enumerate() {
+            for phrase in &fields.phrases {
+                if contains_term(&normalized, phrase) {
+                    phrase_lengths[position] = phrase_lengths[position].max(phrase.chars().count());
+                    credit(position, METADATA_WEIGHT, METADATA_WEIGHT, "metadata match");
+                    for (index, term) in terms.iter().enumerate() {
+                        if contains_term(phrase, term) {
+                            matched_terms[position][index] = true;
+                        }
+                    }
+                    query_phrases.push(phrase.as_str());
+                }
+            }
+        }
+
+        let mut symptom = vec![false; self.len()];
+        let mut variants = vec![0; self.len()];
         query_phrases.sort();
         query_phrases.dedup();
         for (position, hits) in matched_terms.iter().enumerate() {
-            scores[position] += hits.iter().filter(|hit| **hit).count() as u32 * 25;
+            if single_symbol && best_signal[position] < TITLE_WEIGHT && !hits.iter().all(|hit| *hit)
+            {
+                scores[position] = 0;
+                continue;
+            }
+            if scores[position] == 0 {
+                continue;
+            }
+            let fields = &self.fields[position];
+            let exact = hits.iter().filter(|hit| **hit).count();
+            if exact >= 2
+                && exact * 3 < terms.len() * 2
+                && ((distinctive(&fields.title) && contains_term(&normalized, &fields.title))
+                    || (fields.body.contains("## problem\n")
+                        && fields
+                            .body
+                            .split_once("## problem\n")
+                            .is_some_and(|(_, body)| {
+                                let problem = body
+                                    .trim_start()
+                                    .lines()
+                                    .next()
+                                    .unwrap_or_default()
+                                    .trim_matches('`');
+                                distinctive(problem) && contains_term(&normalized, problem)
+                            })))
+            {
+                symptom[position] = true;
+            }
+            if !diagnostic
+                && !single_symbol
+                && exact >= 2
+                && exact * 3 < terms.len() * 2
+                && terms.len() <= 16
+                && best_signal[position] < TITLE_WEIGHT
+            {
+                variants[position] = terms
+                    .iter()
+                    .zip(hits)
+                    .filter(|(term, hit)| !**hit && has_variant(fields, term))
+                    .count();
+            }
+            scores[position] +=
+                variants[position] as u32 * 5 + rarity[position] + exact as u32 * 25;
             // The same symptom in ordinary Markdown carries the same phrase signal.
             for phrase in &query_phrases {
-                if contains_term(&self.titles[position], phrase)
-                    || contains_term(&self.bodies[position], phrase)
+                if fields.phrases.iter().any(|v| v == phrase)
+                    || contains_term(&fields.title, phrase)
+                    || (fields.body.contains(phrase) && contains_term(&fields.body, phrase))
                 {
                     phrase_lengths[position] = phrase_lengths[position].max(phrase.chars().count());
+                    symptom[position] |= distinctive(phrase);
                 }
             }
         }
@@ -304,13 +625,10 @@ impl KnowledgeIndex {
         // An explicit language is useful context for weak lexical matches.
         // Exact error codes still take priority, and unclassified user notes remain eligible.
         if let Some(language) = query_language {
-            for (position, document) in self.documents.iter().enumerate() {
-                if best_signal[position] < IDENTIFIER_WEIGHT
-                    && let Some(other) = document
-                        .metadata
-                        .language
-                        .as_deref()
-                        .and_then(language_family)
+            for (position, fields) in self.fields.iter().enumerate() {
+                if scores[position] > 0
+                    && best_signal[position] < IDENTIFIER_WEIGHT
+                    && let Some(other) = fields.family()
                     && language != other
                 {
                     scores[position] = 0;
@@ -337,6 +655,8 @@ impl KnowledgeIndex {
                     localized.body.push_str(body);
                 }
                 SearchResult {
+                    doc_idx: position,
+                    complete_symptom: symptom[position],
                     source_id: localized.source_id.clone(),
                     title: localized.title.clone(),
                     kind: localized.kind.clone(),
@@ -346,6 +666,12 @@ impl KnowledgeIndex {
                     match_reason: reasons[position].to_owned(),
                     ranking_reasons: {
                         let mut context = vec![reasons[position].to_owned()];
+                        if symptom[position] {
+                            context.push("complete symptom phrase".into());
+                        }
+                        if variants[position] > 0 {
+                            context.push("word variants".into());
+                        }
                         if source_weight(&document.source) > 0 {
                             context.push(format!("source preference: {}", document.source));
                         }
@@ -363,11 +689,36 @@ impl KnowledgeIndex {
                     },
                     document: localized,
                     excerpt: String::new(),
-                    matched_terms: matched_terms[position].iter().filter(|hit| **hit).count(),
+                    matched_terms: matched_terms[position].iter().filter(|hit| **hit).count()
+                        + variants[position],
                     query_terms: terms.len(),
                 }
             })
             .collect();
+        // A shared error code is ambiguous only if a compatible alternative exists.
+        if let Some(language) = query_language {
+            let family = |r: &SearchResult| self.fields(r).family();
+            if results
+                .iter()
+                .any(|r| super::retrieval::is_adequate(r) && family(r) == Some(language))
+            {
+                let shared_codes: Vec<_> = results
+                    .iter()
+                    .filter(|r| family(r) == Some(language) && r.match_reason == "exact error code")
+                    .filter_map(|r| self.fields(r).code.as_deref())
+                    .collect();
+                results.retain(|r| {
+                    (r.match_reason == "exact error code"
+                        && !self
+                            .fields(r)
+                            .code
+                            .as_deref()
+                            .is_some_and(|code| shared_codes.contains(&code)))
+                        || self.fields(r).matches_id(&normalized)
+                        || family(r).is_none_or(|other| other == language)
+                });
+            }
+        }
         if let Some(project) = project {
             for result in results
                 .iter_mut()
@@ -377,9 +728,8 @@ impl KnowledgeIndex {
                 if let Some(language) = &metadata.language
                     && let Some(detected) = project.languages.iter().find(|detected| {
                         language.eq_ignore_ascii_case(detected)
-                            || language_family(&language.to_lowercase()).is_some_and(|family| {
-                                language_family(&detected.to_lowercase()) == Some(family)
-                            })
+                            || language_family(language)
+                                .is_some_and(|family| language_family(detected) == Some(family))
                     })
                 {
                     result
@@ -410,12 +760,6 @@ impl KnowledgeIndex {
                 result.score += project_context_weight(result);
             }
         }
-        let phrase_by_source: HashMap<_, _> = self
-            .documents
-            .iter()
-            .zip(phrase_lengths)
-            .map(|(document, length)| (document.source_id.as_str(), length))
-            .collect();
         results.sort_by(|left, right| {
             (right.match_reason == "exact error code")
                 .cmp(&(left.match_reason == "exact error code"))
@@ -439,17 +783,22 @@ impl KnowledgeIndex {
                 .then_with(|| {
                     (right.match_reason == "title match").cmp(&(left.match_reason == "title match"))
                 })
-                .then_with(|| {
-                    phrase_by_source
-                        .get(right.source_id.as_str())
-                        .cmp(&phrase_by_source.get(left.source_id.as_str()))
-                })
+                .then_with(|| phrase_lengths[right.doc_idx].cmp(&phrase_lengths[left.doc_idx]))
                 .then_with(|| right.score.cmp(&left.score))
+                .then_with(|| {
+                    source_weight(&right.document.source).cmp(&source_weight(&left.document.source))
+                })
+                .then_with(|| {
+                    right
+                        .document
+                        .evidence_rank()
+                        .cmp(&left.document.evidence_rank())
+                })
                 .then_with(|| left.document.title.cmp(&right.document.title))
                 .then_with(|| left.source_id.cmp(&right.source_id))
                 .then_with(|| left.source_locator.cmp(&right.source_locator))
         });
-        let mut results = select(&normalized, results);
+        let mut results = select(self, &normalized, results);
         for result in &mut results {
             let code = result
                 .document
@@ -513,9 +862,32 @@ fn localized_body<'a>(body: &'a str, language: &str) -> &'a str {
     }
 }
 
-fn add_lookup_value(map: &mut HashMap<String, Vec<usize>>, value: &str, position: usize) {
+fn add_lookup_value(
+    map: &mut HashMap<String, Vec<usize>>,
+    value: &str,
+    position: usize,
+    ascii_only: bool,
+) {
     let normalized = value.to_lowercase();
+    // Purely non-ASCII metadata (including Thai trigrams) cannot supply
+    // lexical terms to an ASCII query. Phrase matching uses Fields separately.
+    if ascii_only && !normalized.bytes().any(|c| c.is_ascii_alphanumeric()) {
+        return;
+    }
     map.entry(normalized.clone()).or_default().push(position);
+    if value
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        return;
+    }
+    if !value.contains(char::is_whitespace) && !normalized.chars().any(is_thai) {
+        for part in symbol_query_terms(value, &normalized) {
+            if part != normalized {
+                map.entry(part).or_default().push(position);
+            }
+        }
+    }
     if normalized.chars().any(is_thai) {
         for fragment in query_terms(&normalized) {
             if fragment != normalized {
@@ -523,6 +895,20 @@ fn add_lookup_value(map: &mut HashMap<String, Vec<usize>>, value: &str, position
             }
         }
     }
+}
+
+fn symbol_query_terms(query: &str, normalized: &str) -> Vec<String> {
+    if !query.bytes().any(|c| c.is_ascii_uppercase()) {
+        return query_terms(normalized);
+    }
+    let mut expanded = String::new();
+    for word in query.split(|c: char| !c.is_alphanumeric() && !is_thai(c)) {
+        split_symbol(word, |part| {
+            expanded.push_str(part);
+            expanded.push(' ');
+        });
+    }
+    query_terms(&expanded.to_lowercase())
 }
 
 fn query_terms(normalized: &str) -> Vec<String> {
@@ -556,24 +942,126 @@ pub(crate) fn contains_term(text: &str, term: &str) -> bool {
     term_matches(text, term).next().is_some()
 }
 
-fn language_family(value: &str) -> Option<&'static str> {
-    match value {
-        "rust" | "rustc" | "cargo" => Some("rust"),
-        "python" | "pytest" | "ไพทอน" => Some("python"),
-        "typescript" | "javascript" | "node" | "nodejs" | "node.js" => Some("javascript"),
-        "go" => Some("go"),
-        _ => None,
+fn distinctive(phrase: &str) -> bool {
+    phrase.len() >= 9
+        && phrase
+            .split_whitespace()
+            .filter(|w| {
+                w.len() >= 3
+                    && !is_stopword(w)
+                    && !matches!(*w, "error" | "failed" | "cannot" | "not" | "when")
+            })
+            .take(2)
+            .count()
+            >= 2
+}
+
+// Only regular inflections of sufficiently long alphabetic words qualify.
+// Match both sides at word boundaries, never a prefix of an identifier.
+fn stem(word: &str) -> Option<&str> {
+    if word.len() < 5 || !word.bytes().all(|b| b.is_ascii_lowercase()) {
+        return None;
     }
+    for suffix in ["ing", "ed", "er", "s", "e"] {
+        if let Some(base) = word.strip_suffix(suffix)
+            && base.len() >= 5
+        {
+            return Some(base);
+        }
+    }
+    Some(word)
+}
+
+fn has_variant(fields: &Fields, word: &str) -> bool {
+    let Some(root) = stem(word) else { return false };
+    let matches = |text: &str| {
+        text.match_indices(root).any(|(start, _)| {
+            if text[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_')
+            {
+                return false;
+            }
+            let token = text[start..]
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .next()
+                .unwrap_or_default();
+            token != word && stem(token) == Some(root)
+        })
+    };
+    matches(&fields.title)
+        || fields.keywords.iter().any(|v| matches(v))
+        || (fields.body.contains(root) && matches(&fields.body))
+}
+
+fn language_family(value: &str) -> Option<&'static str> {
+    [
+        "rust",
+        "rustc",
+        "cargo",
+        "python",
+        "pytest",
+        "pip",
+        "fastapi",
+        "uvicorn",
+        "pydantic",
+        "docker",
+        "git",
+        "linux",
+        "kubernetes",
+        "k8s",
+        "mysql",
+        "mongodb",
+        "nginx",
+        "ruby",
+        "php",
+        "dotnet",
+        "kotlin",
+        "swift",
+        "redis",
+        "postgresql",
+        "java",
+        "graphql",
+        "ไพทอน",
+        "typescript",
+        "javascript",
+        "node",
+        "nodejs",
+        "node.js",
+        "go",
+    ]
+    .into_iter()
+    .find(|name| value.eq_ignore_ascii_case(name))
+    .map(|name| match name {
+        "rust" | "rustc" | "cargo" => "rust",
+        "python" | "pytest" | "ไพทอน" | "pip" | "fastapi" | "uvicorn" | "pydantic" => {
+            "python"
+        }
+        "node" | "nodejs" | "node.js" | "typescript" | "javascript" => "javascript",
+        "k8s" => "kubernetes",
+        _ => name,
+    })
 }
 
 fn query_language(query: &str) -> Option<&'static str> {
+    // A container command can name another runtime as its image argument.
+    let mut words = query.split_whitespace();
+    if matches!(words.next(), Some("docker" | "podman"))
+        && matches!(
+            words.next(),
+            Some("run" | "compose" | "exec" | "build" | "pull")
+        )
+    {
+        return Some("docker");
+    }
     let mut language = None;
     for word in query.split(|c: char| !c.is_alphanumeric()) {
         // Lowercase 'go' is also an ordinary English verb.
         if word == "go" {
             continue;
         }
-        if let Some(found) = language_family(&word.to_lowercase()) {
+        if let Some(found) = language_family(word) {
             if language.is_some_and(|previous| previous != found) {
                 return None;
             }
@@ -583,7 +1071,10 @@ fn query_language(query: &str) -> Option<&'static str> {
     language
 }
 
-fn term_matches<'a>(text: &'a str, term: &'a str) -> impl Iterator<Item = (usize, &'a str)> {
+pub(super) fn term_matches<'a>(
+    text: &'a str,
+    term: &'a str,
+) -> impl Iterator<Item = (usize, &'a str)> {
     let thai = term.chars().any(is_thai);
     text.match_indices(term).filter(move |(start, _)| {
         !term.is_empty()
@@ -602,7 +1093,8 @@ fn trim_thai_question_words(mut term: &str) -> &str {
             break;
         }
     }
-    for suffix in ["อย่างไร", "ยังไง"] {
+    for suffix in ["อย่างไร", "ยังไง", "สองครั้ง", "อยู่แล้ว", "แบบ", "ครั้ง"]
+    {
         if let Some(rest) = term.strip_suffix(suffix) {
             term = rest;
             break;
@@ -639,6 +1131,21 @@ fn is_stopword(term: &str) -> bool {
             | "with"
             | "work"
             | "works"
+            | "keeps"
+            | "แบบ"
+            | "ครั้ง"
+            | "สองครั้ง"
+            | "ที่"
+            | "ของ"
+            | "ใน"
+            | "กับ"
+            | "ได้"
+            | "เป็น"
+            | "ให้"
+            | "หรือ"
+            | "และ"
+            | "อยู่แล้ว"
+            | "แก้ปัญหา"
             | "แก้"
             | "ปัญหา"
             | "วิธี"

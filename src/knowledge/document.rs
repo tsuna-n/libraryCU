@@ -61,6 +61,15 @@ pub struct TroubleshootingDetails {
 }
 
 impl KnowledgeDocument {
+    pub(super) fn evidence_rank(&self) -> (u8, Option<u64>) {
+        let verification = match self.verification_status.as_str() {
+            "recorded-check" => 2,
+            "user-reported" => 1,
+            _ => 0,
+        };
+        (verification, self.metadata.updated_at_unix)
+    }
+
     pub fn qualified_id(&self) -> &str {
         &self.source_id
     }

@@ -386,6 +386,9 @@ pub struct McpArgs {
     /// Exclude user notes, installed packages and built-in knowledge
     #[arg(long)]
     pub project_only: bool,
+    /// Allow saving new memory entries inside the fixed project store
+    #[arg(long)]
+    pub allow_write: bool,
 }
 
 #[derive(Debug, Subcommand)]

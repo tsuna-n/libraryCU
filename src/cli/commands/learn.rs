@@ -272,7 +272,7 @@ fn field(
     }
 }
 
-fn clean(value: &str) -> Result<String> {
+pub(crate) fn clean(value: &str) -> Result<String> {
     if value.len() > MAX_FIELD_BYTES {
         bail!("capture field exceeds 16 KB; nothing was saved");
     }
@@ -282,7 +282,7 @@ fn clean(value: &str) -> Result<String> {
     Ok(security::redact_sensitive(value.trim()))
 }
 
-fn prepare(
+pub(crate) fn prepare(
     args: &LearnArgs,
     project: Option<&Path>,
 ) -> Result<(String, String, knowledge::KnowledgeMetadata)> {

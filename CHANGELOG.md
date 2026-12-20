@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.8.0 — AI agent memory upgrades
+
+### Added
+
+- In-memory, mtime-validated `CachedRetrievalStore` used by the MCP server:
+  repeated `search_knowledge`, `inspect_knowledge`, and `explain_error` calls
+  reuse parsed documents and the retrieval index in RAM, auto-invalidate when
+  project or user knowledge files change, and never write cache files to disk.
+- Bounded IDF (term-rarity) weighting so rare technical terms and identifiers
+  outweigh generic words while preserving exact error-code, exact identifier,
+  title, complete phrase, source-priority, and no-match abstention invariants.
+- camelCase, snake_case, and dotted symbol sub-tokenization (for example
+  `ConnectionRefused`, `std::io::Error`, `async_trait`) in indexing and query
+  matching.
+- Deterministic verification and freshness tie-breaker on equal relevance and
+  source tier (`recorded_verification` > user-reported > unverified, then newer
+  `updated_at_unix`).
+- `resolve_related_ids` in retrieval to surface `related_ids` linking an entry
+  to its referenced knowledge.
+- Enriched MCP `search_knowledge` results with additive fields `kind`, `tags`,
+  `references`, `related_ids`, `updated_at_unix`, and `troubleshooting`
+  (`problem`, `solution`, `recorded_verification`) so an agent can read the
+  actionable solution and related entries in one round-trip.
+- Opt-in `lbc mcp --allow-write` mode exposing `remember_knowledge` (safe
+  atomic save into `<project>/.lbc/knowledge/` with secret redaction,
+  duplicate detection, `force_new`, path-traversal protection, and metadata
+  inference) and `list_knowledge` (filter by `source`, `kind`, `tag`, `limit`).
+  The default MCP mode remains strictly read-only and disk-write free.
+
+### Changed
+
+- Built-in documents are cached through `OnceLock` so YAML frontmatter is
+  parsed once per process instead of on every load.
+- `KnowledgeIndex` builds an inverted posting index and pre-lowercased
+  identifiers/phrases, removing repeated lowercase allocations during search
+  and selection.
+- `search_knowledge` excerpts are ranked faster with the same historical
+  verification labelling and offline behaviour.
+- MCP `inspect_knowledge` now also returns `related_ids` when applicable.
+
 ## 0.7.1 — Offline retrieval
 
 ### Added

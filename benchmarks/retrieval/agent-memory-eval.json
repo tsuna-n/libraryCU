@@ -1,0 +1,518 @@
+{
+  "schema": 1,
+  "description": "Independent synthetic AI-agent memory retrieval evaluation for 0.8.0 accuracy work. Covers noisy multi-line logs, natural-language agent questions, Thai-English mixed queries, qualified symbols/exceptions, cross-stack disambiguation, and hard-negative abstention. Labels are grounded only in the supplied builtin, Python/FastAPI package, and seven fixture notes.",
+  "split": "evaluation",
+  "provenance": {
+    "kind": "synthetic",
+    "id": "agent-memory-eval-2026-12-20-v1",
+    "selection": "Fresh queries authored before any ranking changes for this evaluation. Normalized queries are disjoint from cases.json (40), holdout.json (12), and reliability-evaluation.json (24). Queries intentionally include misleading file paths, variable names, and unsupported technologies to test robustness and abstention. Labels must not be tuned to observed outcomes.",
+    "limits": "40 synthetic cases over a small 59-document corpus; no authentic incident logs or resolution-accuracy claims. Hard negatives target technologies absent from the corpus."
+  },
+  "cases": [
+    {
+      "id": "A01",
+      "language": "rust",
+      "kind": "exact",
+      "query": "error[E0499]: cannot borrow `buffer` as mutable more than once at a time\n --> crates/import_bridge/src/port_parser.rs:74:17\n  |\n74 | let writer = &mut buffer;\n   |               ^^^^^^^^^^^^\n75 | let reader = &mut buffer;\n   |               ^^^^^^^^^^^^ second mutable borrow occurs here",
+      "expected_sources": [
+        "builtin:rust-e0499"
+      ],
+      "rationale": "Rust E0499 error code identifies the multiple mutable borrow note despite a misleading port/import path.",
+      "acceptable_statuses": [
+        "retrieved_guidance"
+      ]
+    },
+    {
+      "id": "A02",
+      "language": "python",
+      "kind": "exact",
+      "query": "Traceback (most recent call last):\n  File \"/srv/port_ownership/report.py\", line 63, in compute_share\n    counts = parse_moved_values(raw)\n  File \"/srv/port_ownership/report.py\", line 41, in parse_moved_values\n    return total / len(rows)\nZeroDivisionError: division by zero",
+      "expected_sources": [
+        "package:python-fastapi-basics:python-arithmetic-errors"
+      ],
+      "rationale": "ZeroDivisionError is decisive; ownership/moved/port words appear only as misleading file and function names.",
+      "acceptable_statuses": [
+        "retrieved_guidance"
+      ]
+    },
+    {
+      "id": "A03",
+      "language": "python",
+      "kind": "exact",
+      "query": "INFO:     127.0.0.1:52044 - \"POST /orders HTTP/1.1\" 422 Unprocessable Entity\n{\"detail\":[{\"type\":\"missing\",\"loc\":[\"body\",\"port_binding\"],\"msg\":\"Field required\",\"input\":{\"import_mode\":\"strict\"}}]}",
+      "expected_sources": [
+        "package:python-fastapi-basics:fastapi-request-validation-422"
+      ],
+      "rationale": "HTTP 422 Unprocessable Entity with body field required maps to FastAPI request validation.",
+      "acceptable_statuses": [
+        "retrieved_guidance"
+      ]
+    },
+    {
+      "id": "A04",
+      "language": "js",
+      "kind": "exact",
+      "query": "node:internal/fs/utils:347\n      throw err;\n      ^\nError: ENOENT: no such file or directory, scandir '/srv/port/module_cache'\n    at Object.readdirSync (node:fs:1167:3)\n    at loadTemplates (/srv/app/import_router.js:22:18)",
+      "expected_sources": [
+        "package:retrieval-benchmark:node-enoent"
+      ],
+      "rationale": "Node ENOENT is decisive even though the noisy path contains port and module.",
+      "acceptable_statuses": [
+        "retrieved_guidance"
+      ]
+    },
+    {
+      "id": "A05",
+      "language": "typescript",
+      "kind": "exact",
+      "query": "src/port_ownership/import_worker.ts(10,24): error TS2307: Cannot find module './import_parser' or its corresponding type declarations.",
+      "expected_sources": [
+        "package:retrieval-benchmark:ts2307"
+      ],
+      "rationale": "TypeScript TS2307 cannot find module note; ownership/import are noise in the path.",
+      "acceptable_statuses": [
+        "retrieved_guidance"
+      ]
+    },
+    {
+      "id": "A06",
+      "language": "go",
+      "kind": "exact",
+      "query": "# example.invalid/import-gateway/port-registry\n./internal/port_registry/loader.go:27:18: undefined: moduleIndex",
+      "expected_sources": [
+        "package:retrieval-benchmark:go-undefined"
+      ],
+      "rationale": "Go compiler undefined identifier with misleading import/port package path.",
+      "acceptable_statuses": [
+        "retrieved_guidance"
+      ]
+    },
+    {
+      "id": "A07",
+      "language": "docker",
+      "kind": "exact",
+      "query": "docker ps\nCannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\nmake: *** [Makefile:12: up] Error 1",
+      "expected_sources": [
+        "builtin:docker-daemon-not-running"
+      ],
+      "rationale": "Docker daemon socket connection error identifies the daemon note; make error is noise.",
+      "acceptable_statuses": [
+        "retrieved_guidance"
+      ]
+    },
+    {
+      "id": "A08",
+      "language": "git",
+      "kind": "exact",
+      "query": "Auto-merging src/port_import.ts\nCONFLICT (content): Merge conflict in src/port_import.ts\nRecorded preimage for 'src/port_import.ts'\nAutomatic merge failed; fix conflicts and then commit the result.",
+      "expected_sources": [
+        "builtin:git-merge-conflict"
+      ],
+      "rationale": "CONFLICT (content) in Auto-merging output identifies Git merge conflict; port/import path is noise.",
+      "acceptable_statuses": [
+        "retrieved_guidance"
+      ]
+    },
+    {
+      "id": "A09",
+      "language": "python",
+      "kind": "natural",
+      "query": "FastAPI returns 422 unprocessable entity for request body",
+      "expected_sources": [
+        "package:python-fastapi-basics:fastapi-request-validation-422"
+      ],
+      "rationale": "Colloquial symptom for FastAPI request validation failure.",
+      "acceptable_statuses": [
+        "retrieved_guidance"
+      ]
+    },
+    {
+      "id": "A10",
+      "language": "python",
+      "kind": "natural",
+      "query": "SQLite database locked during concurrent writes",
+      "expected_sources": [
+        "package:python-fastapi-basics:python-sqlite-database-locked"
+      ],
+      "rationale": "Natural description of sqlite3 database is locked under concurrency.",
+      "acceptable_statuses": [
+        "retrieved_guidance"
+      ]
+    },
+    {
+      "id": "A11",
+      "language": "python",
+      "kind": "natural",
+      "query": "Python warning says coroutine was never awaited after calling an async function",
+      "expected_sources": [
+        "package:python-fastapi-basics:python-coroutine-not-awaited"
+      ],
+      "rationale": "Colloquial description of the missing-await RuntimeWarning.",
+      "acceptable_statuses": [
+        "retrieved_guidance"
+      ]
+    },
+    {
+      "id": "A12",
+      "language": "git",
+      "kind": "natural",
+      "query": "detached HEAD commit recovery after checking out a commit",
+      "expected_sources": [
+        "builtin:git-detached-head"
+      ],
+      "rationale": "Detached HEAD recovery question maps to the Git detached HEAD note.",
+      "acceptable_statuses": [
+        "retrieved_guidance"
+      ]
+    },
+    {
+      "id": "A13",
+      "language": "python",
+      "kind": "natural",
+      "query": "browser blocks FastAPI response because of CORS policy preflight",
+      "expected_sources": [
+        "package:python-fastapi-basics:fastapi-cors"
+      ],
+      "rationale": "CORS policy preflight wording identifies FastAPI CORS guidance.",
+      "acceptable_statuses": [
+        "retrieved_guidance"
+      ]
+    },
+    {
+      "id": "A14",
+      "language": "python",
+      "kind": "natural",
+      "query": "pip cannot resolve conflicting package versions and keeps backtracking",
+      "expected_sources": [
+        "package:python-fastapi-basics:python-pip-resolution-impossible"
+      ],
+      "rationale": "Dependency conflict and resolver backtracking identify ResolutionImpossible.",
+      "acceptable_statuses": [
+        "retrieved_guidance"
+      ]
+    },
+    {
+      "id": "A15",
+      "language": "python",
+      "kind": "natural",
+      "query": "pytest reports fixture not found during test collection",
+      "expected_sources": [
+        "package:python-fastapi-basics:python-pytest-fixture-and-import-errors"
+      ],
+      "rationale": "pytest fixture missing at collection matches the pytest fixture note.",
+      "acceptable_statuses": [
+        "retrieved_guidance"
+      ]
+    },
+    {
+      "id": "A16",
+      "language": "linux",
+      "kind": "natural",
+      "query": "Linux permission denied when executing a deploy script",
+      "expected_sources": [
+        "builtin:linux-permission-denied"
+      ],
+      "rationale": "Permission denied when executing a script maps to Linux EACCES guidance.",
+      "acceptable_statuses": [
+        "retrieved_guidance"
+      ]
+    },
+    {
+      "id": "A17",
+      "language": "rust",
+      "kind": "thai",
+      "query": "Rust แก้ปัญหา borrow ซ้ำแบบ mutable สองครั้ง",
+      "expected_sources": [
+        "builtin:rust-e0499"
+      ],
+      "rationale": "Thai mixed query about two overlapping mutable borrows maps to E0499.",
+      "acceptable_statuses": [
+        "retrieved_guidance"
+      ]
+    },
+    {
+      "id": "A18",
+      "language": "docker",
+      "kind": "thai",
+      "query": "Docker พอร์ตถูกใช้งานอยู่แล้ว แก้ยังไง",
+      "expected_sources": [
+        "builtin:docker-port-in-use"
+      ],
+      "rationale": "Docker explicitly named with Thai port-in-use wording; disambiguates from FastAPI/Node port notes.",
+      "acceptable_statuses": [
+        "retrieved_guidance"
+      ]
+    },
+    {
+      "id": "A19",
+      "language": "python",
+      "kind": "thai",
+      "query": "Python circular import แก้ยังไง",
+      "expected_sources": [
+        "package:python-fastapi-basics:python-circular-import"
+      ],
+      "rationale": "Thai-English circular import question maps to the circular import note.",
+      "acceptable_statuses": [
+        "retrieved_guidance"
+      ]
+    },
+    {
+      "id": "A20",
+      "language": "git",
+      "kind": "thai",
+      "query": "Git merge conflict แก้ไขยังไง",
+      "expected_sources": [
+        "builtin:git-merge-conflict"
+      ],
+      "rationale": "Thai-English merge conflict resolution question maps to the Git merge conflict note.",
+      "acceptable_statuses": [
+        "retrieved_guidance"
+      ]
+    },
+    {
+      "id": "A21",
+      "language": "python",
+      "kind": "thai",
+      "query": "FastAPI ขึ้น 422 validation error ตอนส่ง JSON body ต้องแก้ยังไง",
+      "expected_sources": [
+        "package:python-fastapi-basics:fastapi-request-validation-422"
+      ],
+      "rationale": "Thai mixed query about FastAPI 422 when sending a JSON body.",
+      "acceptable_statuses": [
+        "retrieved_guidance"
+      ]
+    },
+    {
+      "id": "A22",
+      "language": "python",
+      "kind": "thai",
+      "query": "sqlite3 database ถูกล็อก เขียนไม่ได้ ต้องแก้ยังไง",
+      "expected_sources": [
+        "package:python-fastapi-basics:python-sqlite-database-locked"
+      ],
+      "rationale": "Thai wording with sqlite3 database locked maps to the SQLite locking note.",
+      "acceptable_statuses": [
+        "retrieved_guidance"
+      ]
+    },
+    {
+      "id": "A23",
+      "language": "python",
+      "kind": "symbol",
+      "query": "pydantic_core.ValidationError: 1 validation error for Request\nbody.items.0\n  Field required",
+      "expected_sources": [
+        "package:python-fastapi-basics:fastapi-request-validation-422"
+      ],
+      "rationale": "pydantic validation error for Request with Field required is request-side validation, not response validation.",
+      "acceptable_statuses": [
+        "retrieved_guidance"
+      ]
+    },
+    {
+      "id": "A24",
+      "language": "python",
+      "kind": "symbol",
+      "query": "sqlite3.OperationalError: database table is locked in worker thread",
+      "expected_sources": [
+        "package:python-fastapi-basics:python-sqlite-database-locked"
+      ],
+      "rationale": "Qualified sqlite3.OperationalError with locked table maps to the SQLite locking note.",
+      "acceptable_statuses": [
+        "retrieved_guidance"
+      ]
+    },
+    {
+      "id": "A25",
+      "language": "python",
+      "kind": "symbol",
+      "query": "UnboundLocalError: cannot access local variable 'total' where it is not associated with a value",
+      "expected_sources": [
+        "package:python-fastapi-basics:python-name-errors"
+      ],
+      "rationale": "CamelCase UnboundLocalError specific message maps to NameError/UnboundLocalError note.",
+      "acceptable_statuses": [
+        "retrieved_guidance"
+      ]
+    },
+    {
+      "id": "A26",
+      "language": "python",
+      "kind": "symbol",
+      "query": "ModuleNotFoundError: No module named 'starlette_testclient'",
+      "expected_sources": [
+        "package:python-fastapi-basics:python-module-not-found"
+      ],
+      "rationale": "CamelCase ModuleNotFoundError maps to the module not found note.",
+      "acceptable_statuses": [
+        "retrieved_guidance"
+      ]
+    },
+    {
+      "id": "A27",
+      "language": "js",
+      "kind": "symbol",
+      "query": "Error [ERR_MODULE_NOT_FOUND]: Cannot find package '@acme/logger' imported from /srv/api/server.mjs",
+      "expected_sources": [
+        "package:retrieval-benchmark:node-module"
+      ],
+      "rationale": "ERR_MODULE_NOT_FOUND uppercase symbol maps to the Node ESM module note.",
+      "acceptable_statuses": [
+        "retrieved_guidance"
+      ]
+    },
+    {
+      "id": "A28",
+      "language": "typescript",
+      "kind": "symbol",
+      "query": "src/checkout/cart.ts(88,7): error TS2322: Type 'undefined' is not assignable to type 'CartItem'.",
+      "expected_sources": [
+        "package:retrieval-benchmark:ts2322"
+      ],
+      "rationale": "TS2322 error code and incompatible type assignment map to the TypeScript TS2322 note.",
+      "acceptable_statuses": [
+        "retrieved_guidance"
+      ]
+    },
+    {
+      "id": "A29",
+      "language": "python",
+      "kind": "disambiguation",
+      "query": "uvicorn fastapi startup fails: [Errno 98] address already in use on port 8000",
+      "expected_sources": [
+        "package:python-fastapi-basics:fastapi-port-in-use"
+      ],
+      "rationale": "Explicit uvicorn/FastAPI and port 8000 identify the FastAPI/uvicorn port note rather than generic port notes.",
+      "acceptable_statuses": [
+        "retrieved_guidance"
+      ]
+    },
+    {
+      "id": "A30",
+      "language": "js",
+      "kind": "disambiguation",
+      "query": "node http server listen EADDRINUSE: address already in use 0.0.0.0:3000",
+      "expected_sources": [
+        "package:retrieval-benchmark:node-port"
+      ],
+      "rationale": "Explicit Node HTTP server EADDRINUSE identifies the Node port note.",
+      "acceptable_statuses": [
+        "retrieved_guidance"
+      ]
+    },
+    {
+      "id": "A31",
+      "language": "docker",
+      "kind": "disambiguation",
+      "query": "docker run -p 8080:80 nginx: bind: address already in use",
+      "expected_sources": [
+        "builtin:docker-port-in-use"
+      ],
+      "rationale": "Explicit docker run port publishing identifies the Docker port note.",
+      "acceptable_statuses": [
+        "retrieved_guidance"
+      ]
+    },
+    {
+      "id": "A32",
+      "language": "docker",
+      "kind": "multi_source",
+      "query": "docker compose up: Cannot connect to the Docker daemon at unix:///var/run/docker.sock; then bind: address already in use for port 8080",
+      "expected_sources": [
+        "builtin:docker-daemon-not-running",
+        "builtin:docker-port-in-use"
+      ],
+      "rationale": "Two Docker failures in one message: daemon unreachable and host port already in use.",
+      "acceptable_statuses": [
+        "retrieved_guidance"
+      ]
+    },
+    {
+      "id": "A33",
+      "language": "rust",
+      "kind": "negative",
+      "query": "error[E0999]: cannot borrow `port` as mutable more than once at a time",
+      "expected_sources": [],
+      "rationale": "Unsupported Rust error code E0999 sharing generic borrow/mutable/port words; must abstain.",
+      "acceptable_statuses": [
+        "no_adequate_match"
+      ]
+    },
+    {
+      "id": "A34",
+      "language": "typescript",
+      "kind": "negative",
+      "query": "src/worker.ts(14,3): error TS9999: Type 'Lock' is not assignable to type 'Promise<void>'.",
+      "expected_sources": [],
+      "rationale": "Unsupported TypeScript code TS9999 with type/assignment words; must abstain.",
+      "acceptable_statuses": [
+        "no_adequate_match"
+      ]
+    },
+    {
+      "id": "A35",
+      "language": "network",
+      "kind": "negative",
+      "query": "ERR_QUIC_PROTOCOL: connection refused while opening QUIC port 443",
+      "expected_sources": [],
+      "rationale": "Unsupported ERR_QUIC_PROTOCOL shares connection/refused/port but no QUIC corpus note; must abstain.",
+      "acceptable_statuses": [
+        "no_adequate_match"
+      ]
+    },
+    {
+      "id": "A36",
+      "language": "kubernetes",
+      "kind": "negative",
+      "query": "Kubernetes CrashLoopBackOff after readiness probe on port 8080: permission denied",
+      "expected_sources": [],
+      "rationale": "Unsupported Kubernetes CrashLoopBackOff shares port/permission words; must abstain.",
+      "acceptable_statuses": [
+        "no_adequate_match"
+      ]
+    },
+    {
+      "id": "A37",
+      "language": "redis",
+      "kind": "negative",
+      "query": "Redis connection refused: dial tcp 127.0.0.1:6379: connect: connection refused",
+      "expected_sources": [],
+      "rationale": "Redis is unsupported; Python ConnectionRefusedError note is a near-miss but not adequate; must abstain.",
+      "acceptable_statuses": [
+        "no_adequate_match"
+      ]
+    },
+    {
+      "id": "A38",
+      "language": "java",
+      "kind": "negative",
+      "query": "java.lang.NullPointerException: Cannot invoke \"String.length()\" because \"module\" is null",
+      "expected_sources": [],
+      "rationale": "Java NullPointerException shares null/module/exception words with Python notes but is unsupported; must abstain.",
+      "acceptable_statuses": [
+        "no_adequate_match"
+      ]
+    },
+    {
+      "id": "A39",
+      "language": "postgresql",
+      "kind": "negative",
+      "query": "PostgreSQL deadlock detected: process 123 waits for ShareLock on transaction 456",
+      "expected_sources": [],
+      "rationale": "PostgreSQL deadlock shares database/lock words with SQLite note but is unsupported; must abstain.",
+      "acceptable_statuses": [
+        "no_adequate_match"
+      ]
+    },
+    {
+      "id": "A40",
+      "language": "graphql",
+      "kind": "negative",
+      "query": "GraphQL schema error: Cannot query field \"module\" on type \"Query\"",
+      "expected_sources": [],
+      "rationale": "GraphQL schema error shares module/type/error words with corpus notes but is unsupported; must abstain.",
+      "acceptable_statuses": [
+        "no_adequate_match"
+      ]
+    }
+  ]
+}

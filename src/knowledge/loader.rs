@@ -129,14 +129,22 @@ fn load_all_documents_with_roots(
     package_dir: &Path,
     notes_dir: &Path,
 ) -> Result<LoadReport> {
-    let mut documents = Vec::new();
+    static BUILTINS: std::sync::OnceLock<Result<Vec<KnowledgeDocument>, String>> =
+        std::sync::OnceLock::new();
+    let mut documents = BUILTINS
+        .get_or_init(|| {
+            BUILTIN_DOCUMENTS
+                .iter()
+                .map(|(path, content)| {
+                    parse_document_for_source(path, content, "builtin", path, false).map_err(
+                        |error| format!("invalid built-in knowledge document {path}: {error:#}"),
+                    )
+                })
+                .collect()
+        })
+        .clone()
+        .map_err(anyhow::Error::msg)?;
     let mut invalid = Vec::new();
-    for (path, content) in BUILTIN_DOCUMENTS {
-        documents.push(
-            parse_document_for_source(path, content, "builtin", path, false)
-                .with_context(|| format!("invalid built-in knowledge document {path}"))?,
-        );
-    }
     collect_source(
         notes_dir,
         "user",
