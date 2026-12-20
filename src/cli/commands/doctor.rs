@@ -41,7 +41,23 @@ fn knowledge_check(root: &Path, thai: bool) -> DoctorCheck {
         let inspected = (|| -> Result<bool> {
             crate::security::files::reject_symlinks(&path)?;
             match fs::symlink_metadata(&path) {
-                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    for ancestor in path.ancestors().skip(1) {
+                        match fs::symlink_metadata(ancestor) {
+                            Ok(metadata) => {
+                                anyhow::ensure!(
+                                    metadata.is_dir(),
+                                    "{}",
+                                    text(thai, "expected a directory", "ต้องเป็นไดเรกทอรี")
+                                );
+                                break;
+                            }
+                            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                    return Ok(false);
+                }
                 Err(error) => return Err(error.into()),
                 Ok(metadata) => anyhow::ensure!(
                     metadata.is_dir(),

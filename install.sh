@@ -391,11 +391,12 @@ if [[ "$in_path" -eq 0 ]]; then
   CURRENT_SHELL="$(basename "${SHELL:-bash}")"
   # Single quotes prevent spaces, dollars, and command substitutions in prefixes
   # from becoming shell syntax when the user copies the PATH command.
-  QUOTED_DIR="'${INSTALL_DIR//\'/\'\\\'\'}'"
+  # Use sed instead of Bash pattern substitution so quotes and backslashes are
+  # escaped identically on macOS Bash 3.2 and newer Bash versions.
+  QUOTED_DIR="'$(printf '%s' "$INSTALL_DIR" | sed "s/'/'\\\\''/g")'"
   case "$CURRENT_SHELL" in
     fish)
-      FISH_DIR="${INSTALL_DIR//\\/\\\\}"
-      FISH_DIR="'${FISH_DIR//\'/\\\'}'"
+      FISH_DIR="'$(printf '%s' "$INSTALL_DIR" | sed "s/\\\\/\\\\\\\\/g; s/'/\\\\'/g")'"
       printf '  fish_add_path -- %s\n' "$FISH_DIR"
       ;;
     *)
