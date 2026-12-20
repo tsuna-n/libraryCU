@@ -131,9 +131,14 @@ fn explain_keeps_large_log_support_and_search_ask_keep_their_query_limit() {
     std::fs::write(home.path().join("input.log"), &input).unwrap();
     let report = json(home.path(), &["explain", "input.log"]);
     assert!(sources(&report["knowledge"]).contains(&"builtin:rust-e0382".to_owned()));
+    let oversized_query = format!(
+        "error[E0382]: borrow of moved value\n --> app.rs:2:3\n{}",
+        "build context unrelated to the diagnostic\n".repeat(250)
+    );
+    assert!(oversized_query.len() > 8 * 1024);
     for name in ["search", "ask"] {
         let output = command(home.path())
-            .args([name, &input, "--json"])
+            .args([name, &oversized_query, "--json"])
             .output()
             .unwrap();
         assert!(!output.status.success());
